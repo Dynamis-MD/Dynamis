@@ -131,9 +131,18 @@ sigmoid / SiLU, rotations, reductions and the radial bias in fp32.
 ## 5. Determinism
 
 No atomics and fixed reduction orders in every kernel -> the op is bitwise reproducible (tested). The rest of the
-model is made reproducible by the stock-path changes (`docs/uma_stock_changes.md`): a fixed per-edge rotation frame (roll angle 0 instead of fairchem's random one), edge
-vectors through `det_ops.pos_diff` (sorted, not atomic, force accumulation), the deterministic gate expansion,
-fixed-order sums in `balance_channels` and the element references.
+model is made reproducible by the stock-path items of `docs/uma_stock_changes.md`. The stock default has only the
+fixed per-edge rotation frame (roll angle 0 instead of fairchem's random one) and fixed-order sums in
+`balance_channels` and the element references; `UMAModel(fused=True)` always adds `det_ops.FUSED_DET_ITEMS`, whatever
+`deterministic` is: edge vectors through `det_ops.pos_diff` (sorted, not atomic, force accumulation) and the
+deterministic gate expansion. The `backend` item (index_add_det in fairchem's execution backend, ~+11 % on the stock
+path) stays opt-in (`deterministic=True`): the fused path replaces the node scatters it covers. In the torch.compile'd
+parts, inductor chooses the Triton reduction configs by a fixed rule instead of by timing
+(`dynamis_model/compile_cache.py` -> `det_ops.fixed_inductor_reduction_configs()`, process-wide, so also for the stock
+default path), so energies /
+forces do not depend on which process populated the inductor cache (with timing-based autotuning,
+independent cold caches gave forces up to 5e-3 eV/A apart at 2k atoms). The persistent cache
+(`~/.cache/dynamis/inductor`) then only saves compile time; its entries are keyed by the node count as well.
 
 ## 6. Switches
 
@@ -158,6 +167,8 @@ Environment only (read once at import):
 | `DYNAMIS_UMA_CAP_HEADROOM` | `1.15` | fused op: edge and tile capacity headroom |
 | `DYNAMIS_UMA_CAP_N_HEADROOM` | `= CAP_HEADROOM` (UMAModel passes 1.5 with `pad_halo` on several ranks unless set) | fused op: node capacity headroom (`enable_fused(n_headroom=...)` overrides it) |
 | `DYNAMIS_UMA_SHARED_POOL` | `auto` | one CUDA-graph pool for all blocks above `DYNAMIS_UMA_SHARED_POOL_MIN_EP` [1e6] packed edges (`1` always, `0` never) |
+| `DYNAMIS_COMPILE_CACHE_DIR` | `~/.cache/dynamis/inductor` | inductor cache directory (`TORCHINDUCTOR_CACHE_DIR`, if set, wins) |
+| `DYNAMIS_COMPILE_CACHE` | `1` | `0`: leave torch's cache location / switches alone |
 | `DYNAMIS_DATA_DIR`, `DYNAMIS_TEST_LARGE` | - | tests: structure directory; `1` runs the 32k-atom test |
 
 ## 7. Performance (GB200, one GPU, CH4/O2 mixed, `benchmarks/uma_fused/dist_bench.py --fused --graph`)

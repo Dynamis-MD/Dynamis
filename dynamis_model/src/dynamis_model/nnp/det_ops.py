@@ -258,7 +258,9 @@ def fixed_inductor_reduction_configs() -> None:
     ``torch.use_deterministic_algorithms(prior)``). ``dynamic_scale_rblock`` (an uncached timing-based RBLOCK choice
     at the first launch) is turned off. Pointwise kernels are still autotuned: without atomics their config does not
     change the values. Process-wide inductor settings; idempotent; call before the first compiled call.
-    UMAModel(deterministic=True) uses the scoped fixed_inductor_reduction_configs_patch() instead."""
+    Called process-wide by compile_cache.configure_compile_cache() (at import of dynamis_model.nnp.uma: the persistent
+    compile cache must not hold timing-dependent picks), so it applies to every UMAModel, not only deterministic=True;
+    UMAModel(deterministic=True) also enters the scoped fixed_inductor_reduction_configs_patch() while compiling."""
     import torch._inductor.config as ic
     tc = getattr(ic, "test_configs", None)
     if hasattr(tc, "force_filter_reduction_configs"):

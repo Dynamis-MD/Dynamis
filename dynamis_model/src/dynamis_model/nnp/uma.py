@@ -1,4 +1,10 @@
 from contextlib import nullcontext
+
+# persistent inductor cache (see compile_cache.py); configured before fairchem's import, which makes inductor
+# export its /tmp default
+from dynamis_model.compile_cache import configure_compile_cache, set_size_tag
+
+configure_compile_cache()
 import torch
 import torch.distributed as dist
 import torch.distributed.nn.functional as dist_nn
@@ -972,6 +978,7 @@ class UMAModel(DynamisModel):
 
         self.deterministic = bool(deterministic)
         self._det_items = frozenset(det_ops.ALL_DET_ITEMS if self.deterministic else det_ops.DEFAULT_DET_ITEMS)
+        configure_compile_cache()   # no-op if done at import
         self.fused = bool(fused)
         self._fused_applied = False
         self.fused_graph = bool(fused_graph) and self.fused
@@ -1204,6 +1211,8 @@ class UMAModel(DynamisModel):
         else:
             tf32_context = tf32_context_manager()
 
+        # compile-cache entries keyed by the node count (see compile_cache.set_size_tag)
+        set_size_tag(data.pos.shape[0])
         with inference_context, tf32_context:
             output = self.predictor.model(data)
             return self._process_outputs(data, output, undo_refs)
