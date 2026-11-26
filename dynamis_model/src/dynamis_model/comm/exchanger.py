@@ -110,6 +110,12 @@ class Exchanger(ABC):
     def _is_single_rank() -> bool:
         return dist.is_initialized() and dist.get_world_size() == 1
 
+    # Never traced by dynamo: torch.compile reaches these through FeaturePushToExchange (after the graph break in its
+    # forward, dynamo compiles the callee frames). Inductor functionalizes an in-place write into a peer-mapped buffer
+    # (e.g. `peer_view.index_copy_(...)` into symmetric / IPC memory) as "copy the WHOLE peer buffer, scatter, copy it
+    # back", which rewrites rows the peer fills itself in the same window -> a cross-GPU race, stale features, NaN.
+    # Communication therefore always runs eagerly; eager in-place ops touch only their own rows.
+    @torch.compiler.disable
     def feature_push_forward(
         self,
         features_to_push: torch.Tensor,
@@ -133,6 +139,7 @@ class Exchanger(ABC):
 
         return self.feature_push_impl(features_to_push, partition_info)
 
+    @torch.compiler.disable
     def feature_push_backward(
         self,
         grad_output: torch.Tensor,
@@ -355,7 +362,14 @@ class PythonNCCLExchanger(Exchanger):
 
 
 class GPUDirectExchanger(Exchanger):
-    """C++-backed halo exchanger using one-sided GPUDirect / NVLink / Fabric transport."""
+    """C++-backed halo exchanger using one-sided GPUDirect / NVLink / Fabric transport.
+
+    Not replay-safe as part of a captured CUDA graph: the push's peer sync is cuStreamWriteValue32(own counter, g) +
+    cuStreamWaitValue32(peer counters >= g) with g = a HOST-side ++call_counter_. A capture freezes g into the graph's
+    stream memory-op nodes, so from the 2nd replay on the wait is already satisfied and a late peer's ghost rows are
+    read stale. UMAModel(fused_graph=True) on several ranks therefore captures piecewise: the pushes run eagerly
+    between the graph segments (nnp/uma_fused/graphed_predict.PiecewiseGraph), with the live counter.
+    """
 
     def __init__(
         self,
@@ -502,3 +516,76 @@ class GPUDirectExchanger(Exchanger):
         self.exchanger.clear_watchdog_flags()
         self._wired_flags = None
         self.is_ipc_setup = True
+
+
+class PaddedGPUDirectExchanger(GPUDirectExchanger):
+    """GPUDirectExchanger with a capacity-padded ghost block, for UMAModel(fused_graph=True) on several ranks.
+
+    Row layout of a forward result: [local rows: n_local | real ghosts: n_ghost | pad rows: n_full - n_local - n_ghost].
+    n_full = n_local + ceil(n_ghost * HEADROOM) + SLACK is kept while n_local is unchanged and n_ghost fits, so a halo
+    rebuild does not change any shape a captured graph segment has baked in (no re-capture); otherwise n_full is
+    re-sized and ``generation`` += 1 (part of the graph key). The pushes run eagerly (between the segments), so the
+    padding is plain host-driven slicing: pad rows hold a copy of row 0 (UMAModel zeroes their atom types and builds
+    the neighbour list on ``real_rows`` only -> no edges, zero gradient); the backward drops the pad rows' gradient.
+    Like GPUDirectExchanger, not for a whole-call graph (the push itself is not replay-safe).
+
+    The padding is independent of the transport buffers: GPUDirectExchanger's setup keeps its Fabric / IPC buffers and
+    peer mappings across halo rebuilds that fit their capacity (``buffer_growth_factor``); this class only keeps the
+    row count of the tensors the graph segments see."""
+
+    padded = True
+    HEADROOM = 1.3
+    SLACK = 16
+
+    def __init__(
+        self,
+        max_feature_dim: int | None = None,
+        backend: str = "ipc",
+        buffer_growth_factor: float | None = None,
+    ) -> None:
+        super().__init__(max_feature_dim=max_feature_dim, backend=backend, buffer_growth_factor=buffer_growth_factor)
+        self._reset_padding()
+
+    def _reset_padding(self) -> None:
+        self.generation = getattr(self, "generation", 0)
+        self.n_full = None
+        self.n_real = None
+        self._n_local = None
+        self.real_rows = None
+        self.pad_rows = None
+
+    def reset_buffers(self) -> None:
+        super().reset_buffers()
+        self._reset_padding()   # the next setup re-sizes the capacity and bumps `generation`
+
+    def setup_exchanger(self, feature_dim=None, partition_info=None, device=None, *, max_feature_dim=None) -> None:
+        super().setup_exchanger(feature_dim, partition_info, device, max_feature_dim=max_feature_dim)
+        if partition_info is None or self._is_single_rank():
+            return
+        n_local = len(partition_info.partition_indices)
+        n_ghost = int(partition_info.recv_offsets[-1])
+        if self.n_full is None or n_local != self._n_local or n_local + n_ghost > self.n_full:
+            self.n_full = n_local + int(math.ceil(n_ghost * self.HEADROOM)) + self.SLACK
+            self._n_local = n_local
+            self.generation += 1
+        self.n_real = n_local + n_ghost
+        dev = torch.device(device) if device is not None else torch.device("cuda", torch.cuda.current_device())
+        if dev.type == "cuda" and dev.index is None:
+            dev = torch.device("cuda", torch.cuda.current_device())
+        self.real_rows = torch.arange(self.n_real, device=dev)
+        self.pad_rows = torch.arange(self.n_real, self.n_full, device=dev)
+
+    def feature_push_impl(self, features_to_push, partition_info):
+        out = super().feature_push_impl(features_to_push, partition_info)
+        if self.n_full is None or self.n_full == out.shape[0]:
+            return out
+        assert out.shape[0] == self.n_real, (out.shape, self.n_real)
+        padded = out.new_empty(self.n_full, out.shape[1])
+        padded[: self.n_real] = out
+        padded[self.n_real:] = out[:1]
+        return padded
+
+    def feature_push_backward_impl(self, grad_output, input_feature_shape, partition_info):
+        if self.n_full is not None and grad_output.shape[0] == self.n_full != self.n_real:
+            grad_output = grad_output[: self.n_real]
+        return super().feature_push_backward_impl(grad_output, input_feature_shape, partition_info)
