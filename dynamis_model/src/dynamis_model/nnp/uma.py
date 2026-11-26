@@ -791,6 +791,46 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
         return new_model
 
 
+class FP64EnergyBlock(nn.Module):
+    """The per-atom energy MLP (fairchem MLP_EFS_Head.energy_block: Linear-SiLU-Linear-SiLU-Linear, [N,128] -> [N,1])
+    evaluated in FP64, returned in the input dtype. Under TF32 (forced by the fused path, and by fairchem's turbo
+    settings) this head alone biases the energy by ~-6.8e-5 eV/atom (-1.09 eV at 16k atoms, vs an FP32 reference);
+    in FP64 the matmuls are DGEMMs, which TF32 never touches: robust to the global allow_tf32 /
+    float32_matmul_precision state, to torch.compile (precision baked at compile time) and to CUDA-graph capture.
+    Weights stay the wrapped module's fp32 parameters (cast per call: 3 tiny casts, no state; works with the later
+    model.to(dtype) and the in-place MOLE merge of the Sequential's layers). The backward (forces) runs in FP64
+    through the same ops."""
+
+    def __init__(self, inner: nn.Module):
+        super().__init__()
+        self.inner = inner
+
+    def forward(self, x):
+        y = x.to(torch.float64)
+        for m in self.inner:
+            if isinstance(m, nn.Linear):
+                y = torch.nn.functional.linear(
+                    y, m.weight.to(torch.float64), None if m.bias is None else m.bias.to(torch.float64))
+            elif any(True for _ in m.parameters()) or any(True for _ in m.buffers()):
+                # e.g. an unmerged MOLE layer (merge_mole=False): fp64 copies of its tensors for this call
+                pb = {n: t.to(torch.float64) if t.is_floating_point() else t
+                      for n, t in list(m.named_parameters()) + list(m.named_buffers())}
+                y = torch.func.functional_call(m, pb, (y,))
+            else:
+                y = m(y)   # SiLU
+        return y.to(x.dtype)
+
+
+def _install_fp64_energy_head(head) -> bool:
+    eb = getattr(head, "energy_block", None)
+    if isinstance(eb, FP64EnergyBlock) or not isinstance(eb, nn.Sequential):
+        return False
+    # the Linears are still MOLE layers here (UMA checkpoints); the MOLE merge (first predict) replaces them IN PLACE
+    # inside this Sequential -> wrap the Sequential itself, dispatch per layer type at call time
+    head.energy_block = FP64EnergyBlock(eb)
+    return True
+
+
 class MaskedHeadWrapper(nn.Module):
     def __init__(self, original_head):
         super().__init__()
@@ -903,6 +943,7 @@ class UMAModel(DynamisModel):
         graph_edge_pad: float = 1.01,
         pad_halo: bool = True,
         fp16_parts: str = "all,wig32",
+        energy_head_fp64: bool = True,
     ):
         """deterministic: debug option. True -> bitwise reproducible energies and forces on one rank (call to call
         and process to process; fixed order for every fp32 scatter, fixed inductor reduction configs), at ~+16 %
@@ -925,6 +966,7 @@ class UMAModel(DynamisModel):
             ghost block, halo rebuilds that fit keep the captured segments (False: GPUDirectExchanger, every halo
             rebuild re-captures).
         fp16_parts: (fused) FP16 GEMMs outside the edge op + exact Wigner, see fp16_patches.py; "off" = none.
+        energy_head_fp64: per-atom energy MLP in FP64 (both paths).
         """
         from dynamis_model.nnp import det_ops
 
@@ -975,6 +1017,12 @@ class UMAModel(DynamisModel):
         self.main_model.output_heads["energyandforcehead"].head = MaskedHeadWrapper(
             self.main_model.output_heads["energyandforcehead"].head
         )
+        # energy head out of TF32 (both the stock and the fused path run the head through
+        # MaskedHeadWrapper.original_head.energy_block)
+        self.head_fp64 = False
+        if energy_head_fp64:
+            self.head_fp64 = _install_fp64_energy_head(
+                self.main_model.output_heads["energyandforcehead"].head.original_head)
 
         self.num_layers = self.main_model.backbone.num_layers
         self.max_feature_dim = max(

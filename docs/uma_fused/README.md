@@ -124,7 +124,7 @@ FP16 operands with fp32 accumulation everywhere in the edge block (same mantissa
 sigmoid / SiLU, rotations, reductions and the radial bias in fp32.
 * Op vs fp64 reference (synthetic weights, `tests/uma_fused/test_uma_fused_edge_block.py`): output 6.3e-4,
   dx 7.3e-4, dD 7.4e-4, dDinv 7.4e-4, dh 7.1e-4 relative.
-* Whole model, CH4/O2 mixed (W = 1, fused graph) vs an FP32 reference: forces 1.48e-3 relative
+* Whole model, CH4/O2 mixed (W = 1, fused graph, FP64 energy head) vs an FP32 reference: forces 1.48e-3 relative
   (2k and 16k), energy -0.14 eV (2k) / -1.04 eV (16k, -6.5e-5 eV/atom). Stock TF32 path: forces 1.4-1.5e-3.
 * Wigner l = 2: exact fp32 (max abs 1e-7 vs fp64); EDE: fp32 FMAs (1e-7).
 
@@ -149,6 +149,7 @@ before `destroy_process_group()`: the graphs hold captured NCCL collectives and 
 | `graph_edge_pad` | - | `1.01` | whole-call graph: edge capacity = pad x E |
 | `pad_halo` | - | `True` | `fused_graph`, several ranks, default exchanger: `PaddedGPUDirectExchanger` (capacity-padded ghost block, halo rebuilds that fit keep the graph segments); `False` = `GPUDirectExchanger` |
 | `fp16_parts` | - | `"all,wig32"` | FP16 GEMMs outside the edge op (`rad1,rad2,ede,node` = `all`) + exact fp32 l = 2 Wigner (`wig32`); `"off"` = fairchem precision outside the edge op |
+| `energy_head_fp64` | - | `True` | per-atom energy MLP in FP64 (removes the TF32 energy bias of the head, ~-6.8e-5 eV/atom); both paths |
 
 Environment only (read once at import):
 
