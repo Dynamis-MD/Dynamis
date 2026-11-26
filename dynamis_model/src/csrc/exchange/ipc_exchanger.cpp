@@ -39,6 +39,8 @@ struct IPCRankMetadataHeader {
     int64_t num_local;
     int64_t max_feature_dim;
     int64_t num_slots;
+    int64_t x_rows_per_slot;    // allocated (capacity) rows per x slot
+    int64_t grad_rows_per_slot; // allocated (capacity) rows per grad slot
     uint64_t handle_size;
 };
 
@@ -317,7 +319,9 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     int64_t max_feature_dim,
     int64_t rank,
     int64_t world_size,
-    int64_t device_index)
+    int64_t device_index,
+    int64_t x_rows_cap,
+    int64_t grad_rows_cap)
 {
     if (is_setup_ || sync_setup_)
         teardown();
@@ -360,8 +364,12 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     cpu_send_offsets_ = cpu_send_offsets;
     cpu_recv_offsets_ = cpu_recv_offsets;
 
-    int64_t x_rows_per_slot = std::max<int64_t>(1, num_local_ + total_recv_);
-    int64_t grad_rows_per_slot = std::max<int64_t>(1, total_send_);
+    // Capacity rows per slot: at least what this topology needs, more if the caller asks
+    // for headroom so later re-setups can reuse the buffers (see update_offsets()).
+    int64_t x_rows_per_slot = std::max<int64_t>({ 1, num_local_ + total_recv_, x_rows_cap });
+    int64_t grad_rows_per_slot = std::max<int64_t>({ 1, total_send_, grad_rows_cap });
+    x_rows_cap_ = x_rows_per_slot;
+    grad_rows_cap_ = grad_rows_per_slot;
 
     x_buffer = allocate_ipc_buffer(num_slots_ * x_rows_per_slot, max_feature_dim_, device_index);
     grad_recv_buffer =
@@ -381,6 +389,8 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     hdr.num_local = num_local_;
     hdr.max_feature_dim = max_feature_dim_;
     hdr.num_slots = num_slots_;
+    hdr.x_rows_per_slot = x_rows_cap_;
+    hdr.grad_rows_per_slot = grad_rows_cap_;
     hdr.handle_size = static_cast<uint64_t>(x_handle.size());
 
     const size_t ro_bytes = static_cast<size_t>(world_size_ + 1) * sizeof(int64_t);
@@ -415,6 +425,8 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
     std::vector<int64_t> all_num_local(world_size_);
     std::vector<int64_t> all_max_f(world_size_);
     std::vector<int64_t> all_slots(world_size_);
+    std::vector<int64_t> all_x_cap(world_size_);
+    std::vector<int64_t> all_grad_cap(world_size_);
     std::vector<std::vector<uint8_t>> all_x_handles(world_size_);
     std::vector<std::vector<uint8_t>> all_grad_handles(world_size_);
     std::vector<std::vector<uint8_t>> all_sync_handles(world_size_);
@@ -438,6 +450,8 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         all_num_local[r] = hdr.num_local;
         all_max_f[r] = hdr.max_feature_dim;
         all_slots[r] = hdr.num_slots;
+        all_x_cap[r] = hdr.x_rows_per_slot;
+        all_grad_cap[r] = hdr.grad_rows_per_slot;
 
         const uint8_t *p = blob.data() + sizeof(hdr);
         all_x_handles[r].assign(p, p + hdr.handle_size);
@@ -448,10 +462,6 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         p += hdr.handle_size;
         std::memcpy(&all_recv_offsets_flat[r * (world_size_ + 1)], p, ro_bytes);
     }
-
-    const int64_t *so = cpu_send_offsets_.data_ptr<int64_t>();
-    const int64_t *ro = cpu_recv_offsets_.data_ptr<int64_t>();
-    const int64_t *aro = all_recv_offsets_flat.data();
 
     opened_x_ptrs_.assign(world_size_, nullptr);
     opened_grad_ptrs_.assign(world_size_, nullptr);
@@ -476,16 +486,13 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
             if (r == rank_)
                 continue;
 
-            int64_t n_local_r = all_num_local[r];
-            int64_t total_recv_r = aro[r * (world_size_ + 1) + world_size_];
             int64_t slots_r = all_slots[r];
             int64_t max_f_r = all_max_f[r];
 
             // 1. Import x_buffer from rank r
             {
                 size_t num_bytes_x = static_cast<size_t>(slots_r) *
-                        static_cast<size_t>(std::max<int64_t>(1, n_local_r + total_recv_r)) *
-                        max_f_r * sizeof(float);
+                        static_cast<size_t>(all_x_cap[r]) * max_f_r * sizeof(float);
                 size_t padded_size_x =
                         ((num_bytes_x + granularity - 1) / granularity) * granularity;
 
@@ -519,15 +526,8 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
 
             // 2. Import grad_recv_buffer from rank r
             {
-                int64_t total_send_r = 0;
-                for (int64_t j = 0; j < world_size_; ++j) {
-                    int64_t count_r_to_j =
-                            aro[j * (world_size_ + 1) + r + 1] - aro[j * (world_size_ + 1) + r];
-                    total_send_r += count_r_to_j;
-                }
                 size_t num_bytes_grad = static_cast<size_t>(slots_r) *
-                        static_cast<size_t>(std::max<int64_t>(1, total_send_r)) *
-                        max_f_r * sizeof(float);
+                        static_cast<size_t>(all_grad_cap[r]) * max_f_r * sizeof(float);
                 size_t padded_size_grad =
                         ((num_bytes_grad + granularity - 1) / granularity) * granularity;
 
@@ -594,7 +594,31 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         }
     }
 
-    // Build forward push targets (with 2-slot stride on remote rank)
+    peer_max_f_ = all_max_f;
+    peer_slots_ = all_slots;
+    peer_x_cap_ = all_x_cap;
+    peer_grad_cap_ = all_grad_cap;
+    build_push_targets(all_num_local, all_recv_offsets_flat);
+    is_setup_ = true;
+
+    setup_sync(all_sync_handles);
+
+    cudaSetDevice(prev_device);
+}
+
+// ---------------------------------------------------------------------------
+// Push-target construction (shared by connect() and update_offsets())
+// ---------------------------------------------------------------------------
+
+void IPCExchanger::build_push_targets(const std::vector<int64_t> &all_num_local,
+                                      const std::vector<int64_t> &all_recv_offsets_flat)
+{
+    const int64_t *so = cpu_send_offsets_.data_ptr<int64_t>();
+    const int64_t *ro = cpu_recv_offsets_.data_ptr<int64_t>();
+    const int64_t *aro = all_recv_offsets_flat.data();
+
+    // Forward push targets (with 2-slot stride on remote rank). The slot stride is the
+    // peer's allocated capacity, which stays fixed while buffers are reused.
     std::vector<PushTarget> fwd_targets_host(world_size_);
     for (int64_t r = 0; r < world_size_; ++r) {
         if (r == rank_) {
@@ -605,8 +629,9 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         int64_t recv_offset_on_r_from_us = aro[r * (world_size_ + 1) + rank_];
         int64_t n_local_r = all_num_local[r];
         int64_t total_recv_r = aro[r * (world_size_ + 1) + world_size_];
-        int64_t x_rows_per_slot_r = std::max<int64_t>(1, n_local_r + total_recv_r);
-        int64_t slot_stride_r = (all_slots[r] > 1) ? (x_rows_per_slot_r * all_max_f[r]) : 0;
+        TORCH_CHECK(n_local_r + total_recv_r <= peer_x_cap_[r], "rank ", r,
+                    " x rows exceed its buffer capacity");
+        int64_t slot_stride_r = (peer_slots_[r] > 1) ? (peer_x_cap_[r] * peer_max_f_[r]) : 0;
 
         fwd_targets_host[r].remote_ptr = static_cast<float *>(opened_x_ptrs_[r]);
         fwd_targets_host[r].slot_stride = slot_stride_r;
@@ -615,7 +640,7 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         fwd_targets_host[r].send_count = so[r + 1] - so[r];
     }
 
-    // Build backward push targets (with 2-slot stride on remote rank)
+    // Backward push targets (with 2-slot stride on remote rank)
     std::vector<PushTarget> bwd_targets_host(world_size_);
     for (int64_t r = 0; r < world_size_; ++r) {
         if (r == rank_) {
@@ -632,8 +657,10 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
                 offset_in_peer_grad += count_r_to_j;
             total_send_r += count_r_to_j;
         }
-        int64_t grad_rows_per_slot_r = std::max<int64_t>(1, total_send_r);
-        int64_t slot_stride_r = (all_slots[r] > 1) ? (grad_rows_per_slot_r * all_max_f[r]) : 0;
+        TORCH_CHECK(total_send_r <= peer_grad_cap_[r], "rank ", r,
+                    " grad rows exceed its buffer capacity");
+        int64_t slot_stride_r =
+                (peer_slots_[r] > 1) ? (peer_grad_cap_[r] * peer_max_f_[r]) : 0;
 
         bwd_targets_host[r].remote_ptr = static_cast<float *>(opened_grad_ptrs_[r]);
         bwd_targets_host[r].slot_stride = slot_stride_r;
@@ -645,6 +672,8 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
     auto device = torch::Device(torch::kCUDA, device_id_);
     auto byte_opts = torch::TensorOptions().dtype(torch::kUInt8).device(device);
 
+    // Fresh tensors (not in-place writes): earlier pushes still queued on a stream may
+    // read the previous targets; the caching allocator keeps those alive stream-ordered.
     fwd_targets_ =
             torch::empty({ static_cast<int64_t>(sizeof(PushTarget) * world_size_) }, byte_opts);
     {
@@ -663,15 +692,57 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
                     "cudaMemcpy bwd_targets failed: ", cudaGetErrorString(err_cpy));
     }
 
+    staging_buffer_.reset();
     if (total_send_ > 0) {
         auto buf_opts = torch::TensorOptions().dtype(torch::kFloat).device(device);
         staging_buffer_ = torch::empty({ total_send_, max_feature_dim_ }, buf_opts);
     }
 
     ce_fwd_targets_ = fwd_targets_host;
-    is_setup_ = true;
+}
 
-    setup_sync(all_sync_handles);
+void IPCExchanger::update_offsets(const dynamis_state::PartitionMessagePassingInfo &partition_info,
+                                  const std::vector<int64_t> &all_num_local,
+                                  const std::vector<int64_t> &all_recv_offsets_flat)
+{
+    TORCH_CHECK(is_setup_ && sync_setup_, "update_offsets: exchanger is not connected");
+    TORCH_CHECK(static_cast<int64_t>(all_num_local.size()) == world_size_ &&
+                        static_cast<int64_t>(all_recv_offsets_flat.size()) ==
+                                world_size_ * (world_size_ + 1),
+                "update_offsets: expected ", world_size_, " ranks of metadata");
+
+    int prev_device = 0;
+    cudaGetDevice(&prev_device);
+    cudaSetDevice(device_id_);
+
+    auto cpu_send_offsets = partition_info.send_offsets.to(torch::kCPU, torch::kInt64).contiguous();
+    auto cpu_recv_offsets = partition_info.recv_offsets.to(torch::kCPU, torch::kInt64).contiguous();
+    TORCH_CHECK(cpu_send_offsets.numel() == world_size_ + 1 &&
+                        cpu_recv_offsets.numel() == world_size_ + 1,
+                "send/recv offsets must have world_size + 1 elements");
+
+    int64_t num_local = partition_info.partition_indices.numel();
+    int64_t total_send = cpu_send_offsets.data_ptr<int64_t>()[world_size_];
+    int64_t total_recv = cpu_recv_offsets.data_ptr<int64_t>()[world_size_];
+    TORCH_CHECK(num_local + total_recv <= x_rows_cap_ && total_send <= grad_rows_cap_,
+                "update_offsets: local topology exceeds buffer capacity");
+    TORCH_CHECK(all_num_local[rank_] == num_local &&
+                        all_recv_offsets_flat[rank_ * (world_size_ + 1) + world_size_] ==
+                                total_recv,
+                "update_offsets: gathered metadata does not match local partition_info");
+
+    num_local_ = num_local;
+    total_send_ = total_send;
+    total_recv_ = total_recv;
+
+    auto dev = torch::Device(torch::kCUDA, device_id_);
+    send_offsets_ = partition_info.send_offsets.to(dev, torch::kInt64).contiguous();
+    send_local_indices_ = partition_info.send_local_indices.to(dev, torch::kInt64).contiguous();
+    recv_offsets_ = partition_info.recv_offsets.to(dev, torch::kInt64).contiguous();
+    cpu_send_offsets_ = cpu_send_offsets;
+    cpu_recv_offsets_ = cpu_recv_offsets;
+
+    build_push_targets(all_num_local, all_recv_offsets_flat);
 
     cudaSetDevice(prev_device);
 }
@@ -1370,6 +1441,12 @@ void IPCExchanger::teardown()
 
     staging_buffer_.reset();
     ce_fwd_targets_.clear();
+    peer_max_f_.clear();
+    peer_slots_.clear();
+    peer_x_cap_.clear();
+    peer_grad_cap_.clear();
+    x_rows_cap_ = 0;
+    grad_rows_cap_ = 0;
     fwd_targets_.reset();
     bwd_targets_.reset();
     cpu_send_offsets_.reset();

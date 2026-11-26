@@ -60,7 +60,15 @@ PYBIND11_MODULE(dynamis_model_impl, m)
             .def("prepare_setup", &dynamis_model::FeatureExchanger::prepare_setup,
                  "Allocate max_feature_dim buffers and return opaque local metadata bytes",
                  py::arg("partition_info"), py::arg("max_feature_dim"), py::arg("rank"),
-                 py::arg("world_size"), py::arg("device_index"))
+                 py::arg("world_size"), py::arg("device_index"), py::arg("x_rows_cap") = 0,
+                 py::arg("grad_rows_cap") = 0)
+            .def("update_offsets", &dynamis_model::FeatureExchanger::update_offsets,
+                 "Swap in new CSR offsets/indices, keeping buffers and peer mappings",
+                 py::arg("partition_info"), py::arg("all_num_local"),
+                 py::arg("all_recv_offsets_flat"))
+            .def_property_readonly("x_rows_cap", &dynamis_model::FeatureExchanger::x_rows_cap)
+            .def_property_readonly("grad_rows_cap",
+                                   &dynamis_model::FeatureExchanger::grad_rows_cap)
             .def("complete_setup", &dynamis_model::FeatureExchanger::complete_setup,
                  "Connect to peers using all-gathered metadata bytes from all ranks",
                  py::arg("all_rank_metadata"))

@@ -41,7 +41,9 @@ public:
                            int64_t max_feature_dim,
                            int64_t rank,
                            int64_t world_size,
-                           int64_t device_index) = 0;
+                           int64_t device_index,
+                           int64_t x_rows_cap = 0,
+                           int64_t grad_rows_cap = 0) = 0;
 
     // Step 2 of setup: connect to peers using the all-gathered metadata blobs from all ranks.
     virtual void connect(const std::vector<std::vector<uint8_t>> &all_rank_metadata) = 0;
@@ -102,7 +104,18 @@ public:
                            int64_t max_feature_dim,
                            int64_t rank,
                            int64_t world_size,
-                           int64_t device_index) override;
+                           int64_t device_index,
+                           int64_t x_rows_cap = 0,
+                           int64_t grad_rows_cap = 0) override;
+
+    // Re-point the push targets at a new halo topology while keeping buffers, sync
+    // counters and peer mappings. Every rank must call it with the same all-gathered
+    // metadata, and every rank's rows must fit the capacities exchanged at connect().
+    void update_offsets(const dynamis_state::PartitionMessagePassingInfo &partition_info,
+                        const std::vector<int64_t> &all_num_local,
+                        const std::vector<int64_t> &all_recv_offsets_flat);
+    int64_t x_rows_cap() const { return x_rows_cap_; }
+    int64_t grad_rows_cap() const { return grad_rows_cap_; }
 
     void connect(const std::vector<std::vector<uint8_t>> &all_rank_metadata) override;
 
@@ -166,6 +179,16 @@ private:
 
     void launch_forward_impl(torch::Tensor x_slot_view, int64_t feature_dim, int64_t slot,
                              cudaStream_t stream, int64_t ce_threshold_bytes);
+    void build_push_targets(const std::vector<int64_t> &all_num_local,
+                            const std::vector<int64_t> &all_recv_offsets_flat);
+
+    // Allocated rows per slot (local), and per-peer layout from connect().
+    int64_t x_rows_cap_ = 0;
+    int64_t grad_rows_cap_ = 0;
+    std::vector<int64_t> peer_max_f_;
+    std::vector<int64_t> peer_slots_;
+    std::vector<int64_t> peer_x_cap_;
+    std::vector<int64_t> peer_grad_cap_;
 
     int64_t rank_ = 0;
     int64_t world_size_ = 0;
@@ -255,9 +278,18 @@ public:
                   int64_t max_feature_dim,
                   int64_t rank,
                   int64_t world_size,
-                  int64_t device_index);
+                  int64_t device_index,
+                  int64_t x_rows_cap = 0,
+                  int64_t grad_rows_cap = 0);
 
     void complete_setup(const std::vector<std::vector<uint8_t>> &all_rank_metadata);
+
+    // Reuse path: keep buffers / sync counters / peer mappings, only swap CSR offsets.
+    void update_offsets(const dynamis_state::PartitionMessagePassingInfo &partition_info,
+                        const std::vector<int64_t> &all_num_local,
+                        const std::vector<int64_t> &all_recv_offsets_flat);
+    int64_t x_rows_cap() const;
+    int64_t grad_rows_cap() const;
 
     // --- Public exchange interface (works for any F <= max_feature_dim) ---
     torch::Tensor feature_push_forward(const torch::Tensor &local_features);

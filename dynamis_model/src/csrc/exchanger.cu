@@ -29,7 +29,9 @@ std::vector<uint8_t> FeatureExchanger::prepare_setup(
     int64_t max_feature_dim,
     int64_t rank,
     int64_t world_size,
-    int64_t device_index)
+    int64_t device_index,
+    int64_t x_rows_cap,
+    int64_t grad_rows_cap)
 {
     TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
     TORCH_CHECK(max_feature_dim > 0, "FeatureExchanger: max_feature_dim must be positive");
@@ -49,7 +51,34 @@ std::vector<uint8_t> FeatureExchanger::prepare_setup(
                     .contiguous();
 
     return backend_->prepare_local_metadata(x_buffer_, grad_recv_buffer_, partition_info,
-                                            max_feature_dim, rank, world_size, device_index);
+                                            max_feature_dim, rank, world_size, device_index,
+                                            x_rows_cap, grad_rows_cap);
+}
+
+void FeatureExchanger::update_offsets(
+    const dynamis_state::PartitionMessagePassingInfo &partition_info,
+    const std::vector<int64_t> &all_num_local,
+    const std::vector<int64_t> &all_recv_offsets_flat)
+{
+    auto *ipc = dynamic_cast<IPCExchanger *>(backend_.get());
+    TORCH_CHECK(ipc != nullptr, "update_offsets is only supported on IPCExchanger backend");
+    ipc->update_offsets(partition_info, all_num_local, all_recv_offsets_flat);
+    num_local_ = ipc->num_local();
+    total_send_ = ipc->total_send();
+    total_recv_ = ipc->total_recv();
+    send_local_indices_ = ipc->send_local_indices();
+}
+
+int64_t FeatureExchanger::x_rows_cap() const
+{
+    auto *ipc = dynamic_cast<IPCExchanger *>(backend_.get());
+    return ipc ? ipc->x_rows_cap() : 0;
+}
+
+int64_t FeatureExchanger::grad_rows_cap() const
+{
+    auto *ipc = dynamic_cast<IPCExchanger *>(backend_.get());
+    return ipc ? ipc->grad_rows_cap() : 0;
 }
 
 void FeatureExchanger::complete_setup(const std::vector<std::vector<uint8_t>> &all_rank_metadata)
@@ -89,7 +118,8 @@ torch::Tensor FeatureExchanger::feature_push_forward(const torch::Tensor &local_
         local_features.device().index()).stream();
 
     int64_t slot = (num_slots_ > 1) ? backend_->next_slot() : 0;
-    int64_t x_rows_per_slot = std::max<int64_t>(1, N_local + total_recv_);
+    // Slot stride is the allocated capacity (>= N_local + total_recv when buffers are reused).
+    int64_t x_rows_per_slot = x_buffer_.size(0) / num_slots_;
     auto x_slot = x_buffer_.narrow(0, slot * x_rows_per_slot, x_rows_per_slot);
 
     int64_t total_atoms = N_local + total_recv_;
@@ -133,7 +163,7 @@ torch::Tensor FeatureExchanger::feature_push_backward(const torch::Tensor &grad_
     torch::Tensor grad_input = grad_output.narrow(0, 0, N_local).clone();
 
     if (total_send_ > 0) {
-        int64_t grad_rows_per_slot = std::max<int64_t>(1, total_send_);
+        int64_t grad_rows_per_slot = grad_recv_buffer_.size(0) / num_slots_;
         auto grad_slot = grad_recv_buffer_.narrow(0, slot * grad_rows_per_slot, grad_rows_per_slot);
         auto grad_view = grad_slot.reshape({ -1 }).slice(0, 0, total_send_ * F).view({ total_send_, F });
         grad_input.index_add_(0, send_local_indices_, grad_view);

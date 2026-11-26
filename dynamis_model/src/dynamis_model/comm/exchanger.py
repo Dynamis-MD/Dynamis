@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import math
+import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -354,19 +355,65 @@ class PythonNCCLExchanger(Exchanger):
         self.is_ipc_setup = False
 
 
+# (device_index, world_size) -> agreed Fabric flag. Fabric support is a property of the
+# process/driver, so the cross-rank agreement only needs to run once per device.
+_FABRIC_AGREEMENT: dict[tuple[int, int], bool] = {}
+
+
+def _agree_on_fabric(device_index: int, device: torch.device, world_size: int) -> bool:
+    key = (device_index, world_size)
+    cached = _FABRIC_AGREEMENT.get(key)
+    if cached is not None:
+        return cached
+    # Ensure every rank agrees on Fabric vs. legacy IPC before exporting handles
+    # so a mixed IMEX / non-IMEX allocation fails cleanly instead of mismatching.
+    local_fabric = 1 if FeatureExchanger.supports_fabric_handles(device_index) else 0
+    min_fabric = torch.tensor([local_fabric], dtype=torch.int32, device=device)
+    max_fabric = min_fabric.clone()
+    dist.all_reduce(min_fabric, op=dist.ReduceOp.MIN)
+    dist.all_reduce(max_fabric, op=dist.ReduceOp.MAX)
+    if int(min_fabric.item()) != int(max_fabric.item()):
+        raise RuntimeError(
+            "Inconsistent CUDA Fabric (MNNVL/IMEX) support across ranks: some ranks "
+            "have IMEX/Fabric active while others do not. Ensure all nodes share an "
+            "IMEX domain, set DYNAMIS_DISABLE_FABRIC=1 for single-node legacy IPC, "
+            "or use PythonNCCLExchanger."
+        )
+    _FABRIC_AGREEMENT[key] = bool(local_fabric)
+    return bool(local_fabric)
+
+
 class GPUDirectExchanger(Exchanger):
-    """C++-backed halo exchanger using one-sided GPUDirect / NVLink / Fabric transport."""
+    """C++-backed halo exchanger using one-sided GPUDirect / NVLink / Fabric transport.
+
+    Re-setups (one per halo rebuild in MD) reuse the transport: buffers are allocated with
+    ``capacity_headroom`` x the largest per-rank row count, and while every rank's new
+    topology still fits, a re-setup only all-gathers the new CSR sizes and re-points the
+    push targets. The buffers, sync counters (and their generation count) and peer
+    mappings stay; only a capacity overflow, a wider ``max_feature_dim`` or a new
+    rank/world/device does the full teardown + handle exchange. Set
+    ``DYNAMIS_EXCHANGER_REUSE=0`` to force the full path on every call.
+    """
+
+    _ROW_SLACK = 64
 
     def __init__(
         self,
         max_feature_dim: int | None = None,
         backend: str = "ipc",
+        capacity_headroom: float = 1.25,
     ) -> None:
         super().__init__(max_feature_dim=max_feature_dim)
         self.exchanger = FeatureExchanger(backend)
         self.send_buffer = None
         self.grad_recv_buffer = None
         self._wired_flags = None
+        self.capacity_headroom = float(capacity_headroom)
+        self.reuse_enabled = os.environ.get("DYNAMIS_EXCHANGER_REUSE", "1") != "0"
+        # (rank, world_size, device_index, max_feature_dim) of the live connection.
+        self._connection: tuple[int, int, int, int] | None = None
+        self.n_full_setups = 0
+        self.n_reused_setups = 0
 
     def reset_buffers(self) -> None:
         """Tear down C++ transport buffers and reset setup state."""
@@ -374,6 +421,7 @@ class GPUDirectExchanger(Exchanger):
         self.send_buffer = None
         self.grad_recv_buffer = None
         self._wired_flags = None
+        self._connection = None
         self.is_ipc_setup = False
 
     def feature_push_impl(
@@ -442,43 +490,94 @@ class GPUDirectExchanger(Exchanger):
             else torch.cuda.current_device()
         )
 
-        # Ensure every rank agrees on Fabric vs. legacy IPC before exporting handles
-        # so a mixed IMEX / non-IMEX allocation fails cleanly instead of mismatching.
-        local_fabric = 1 if FeatureExchanger.supports_fabric_handles(device_index) else 0
-        min_fabric = torch.tensor([local_fabric], dtype=torch.int32, device=resolved_device)
-        max_fabric = min_fabric.clone()
-        dist.all_reduce(min_fabric, op=dist.ReduceOp.MIN)
-        dist.all_reduce(max_fabric, op=dist.ReduceOp.MAX)
-        if int(min_fabric.item()) != int(max_fabric.item()):
-            raise RuntimeError(
-                "Inconsistent CUDA Fabric (MNNVL/IMEX) support across ranks: some ranks "
-                "have IMEX/Fabric active while others do not. Ensure all nodes share an "
-                "IMEX domain, set DYNAMIS_DISABLE_FABRIC=1 for single-node legacy IPC, "
-                "or use PythonNCCLExchanger."
+        _agree_on_fabric(device_index, resolved_device, world_size)
+
+        # Step 1: one small all-gather of every rank's sizes and recv CSR offsets. Every
+        # rank derives the same keep-or-reallocate decision from it, so the handle
+        # all-gather below is entered by all ranks or by none.
+        num_local = int(partition_info.partition_indices.numel())
+        send_offsets = partition_info.send_offsets.to(torch.int64)
+        recv_offsets = partition_info.recv_offsets.to(torch.int64)
+        conn = self._connection
+        can_keep = (
+            self.reuse_enabled
+            and self.exchanger.is_setup()
+            and conn is not None
+            and conn[:3] == (rank, world_size, device_index)
+            and conn[3] >= resolved_max_dim
+        )
+        head = torch.tensor(
+            [num_local, 1 if can_keep else 0], dtype=torch.int64, device=resolved_device
+        )
+        local_info = torch.cat(
+            [
+                head,
+                send_offsets[-1:].to(resolved_device),
+                recv_offsets.to(resolved_device),
+            ]
+        )
+        all_info = torch.empty(
+            (world_size, local_info.numel()), dtype=torch.int64, device=resolved_device
+        )
+        dist.all_gather_into_tensor(all_info, local_info)
+        all_info_cpu = all_info.cpu()
+        all_num_local = all_info_cpu[:, 0]
+        all_total_send = all_info_cpu[:, 2]
+        all_recv_offsets = all_info_cpu[:, 3:]
+        need_x = int((all_num_local + all_recv_offsets[:, -1]).max().clamp_min(1))
+        need_grad = int(all_total_send.max().clamp_min(1))
+
+        if (
+            bool(all_info_cpu[:, 1].all())
+            and need_x <= self.exchanger.x_rows_cap
+            and need_grad <= self.exchanger.grad_rows_cap
+        ):
+            # Reuse path: same buffers/counters/mappings, new offsets + indices only.
+            # Safe without a barrier: the all-gather above is a collective every rank
+            # reaches only after its previous push returned (each push waits on all peers'
+            # counters), so no peer still writes with the old targets; peers write the
+            # next slot only after their own update_offsets.
+            self.exchanger.update_offsets(
+                partition_info,
+                all_num_local.tolist(),
+                all_recv_offsets.reshape(-1).tolist(),
+            )
+            self.n_reused_setups += 1
+        else:
+            # Full path: allocate with headroom over the largest rank so moderate halo
+            # growth on any rank still fits on the next re-setup.
+            headroom = self.capacity_headroom if self.reuse_enabled else 1.0
+            slack = self._ROW_SLACK if self.reuse_enabled else 0
+            x_cap = int(math.ceil(need_x * headroom)) + slack
+            grad_cap = int(math.ceil(need_grad * headroom)) + slack
+
+            # Allocate 2-slot max_feature_dim buffers and pack local metadata in C++
+            local_meta_bytes = self.exchanger.prepare_setup(
+                partition_info,
+                resolved_max_dim,
+                rank,
+                world_size,
+                device_index,
+                x_cap,
+                grad_cap,
             )
 
-        # Step 1: Allocate 2-slot max_feature_dim buffers and pack local metadata in C++
-        local_meta_bytes = self.exchanger.prepare_setup(
-            partition_info,
-            resolved_max_dim,
-            rank,
-            world_size,
-            device_index,
-        )
+            # Single collective to exchange all handles, sync counters, and CSR offsets
+            local_meta_tensor = torch.tensor(
+                local_meta_bytes, dtype=torch.uint8, device=resolved_device
+            )
+            all_meta_tensor = torch.empty(
+                (world_size, local_meta_tensor.numel()),
+                dtype=torch.uint8,
+                device=resolved_device,
+            )
+            dist.all_gather_into_tensor(all_meta_tensor, local_meta_tensor)
 
-        # Step 2: Single collective to exchange all handles, sync counters, and CSR offsets
-        local_meta_tensor = torch.tensor(
-            local_meta_bytes, dtype=torch.uint8, device=resolved_device
-        )
-        all_meta_tensor = torch.empty(
-            (world_size, local_meta_tensor.numel()),
-            dtype=torch.uint8,
-            device=resolved_device,
-        )
-        dist.all_gather_into_tensor(all_meta_tensor, local_meta_tensor)
+            # Open remote handles and build push targets in C++
+            self.exchanger.complete_setup(all_meta_tensor.cpu().tolist())
+            self._connection = (rank, world_size, device_index, resolved_max_dim)
+            self.n_full_setups += 1
 
-        # Step 3: Open remote handles and build push targets in C++
-        self.exchanger.complete_setup(all_meta_tensor.cpu().tolist())
         self.exchanger.clear_watchdog_flags()
         self._wired_flags = None
         self.is_ipc_setup = True
