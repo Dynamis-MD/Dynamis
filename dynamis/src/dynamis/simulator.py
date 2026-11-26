@@ -482,3 +482,12 @@ class Simulator:
         finally:
             # Runs even on exception/interrupt so timing data isn't lost.
             TimingRegistry.instance().close()
+
+    def close(self) -> None:
+        """Release model resources that must not outlive the process group (call on every rank before
+        dist.destroy_process_group()): e.g. UMAModel's CUDA graphs, which on several ranks hold captured NCCL
+        collectives (destroy_process_group hangs while they are alive). The simulator stays usable; the next
+        step re-captures."""
+        release = getattr(self.model, "release_graphs", None)
+        if release is not None:
+            release()
