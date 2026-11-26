@@ -45,6 +45,7 @@ from dynamis_model.units import EV_PER_A_TO_AMU_A_PER_FS2
 from dynamis_model.nnp.det_ops import DEFAULT_DET_ITEMS
 
 import inspect as _inspect
+import os as _os
 
 from fairchem.core.models.uma.escn_md_block import eSCNMD_Block as _eSCNMD_Block
 
@@ -380,9 +381,10 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
         original_edge_index = graph_dict["edge_index"]
 
         # Filter if num_local is valid
-        filtered_to_local = False
+        filtered_to_local = "edges_local_only" in data_dict   # UMAModel.__call__ already dropped ghost-target edges
         if (
-            num_local is not None
+            not filtered_to_local
+            and num_local is not None
             and isinstance(num_local, int)
             and num_local < data_dict["pos"].shape[0]
         ):
@@ -851,6 +853,39 @@ class MaskedHeadWrapper(nn.Module):
         return outputs
 
 
+def _default_exchanger(graph_mode: bool, pad_halo: bool, multi_rank: bool):
+    """Default halo exchanger: GPUDirectExchanger (CUDA IPC / Fabric). With fused_graph on several ranks and pad_halo,
+    PaddedGPUDirectExchanger: its capacity-padded ghost block keeps the row count, so a halo rebuild that fits re-uses
+    the captured graph segments instead of re-capturing."""
+    if graph_mode and multi_rank and pad_halo:
+        from dynamis_model.comm.exchanger import PaddedGPUDirectExchanger
+
+        return PaddedGPUDirectExchanger
+    return GPUDirectExchanger
+
+
+def _node_headroom(exchanger) -> float | None:
+    """Node-capacity headroom of the fused edge blocks (None = edge_block's default). With the padded halo the ghost
+    capacity regrows in long runs (N_full +10 %): keep the fused op's node capacity ahead of it, else N > N_cap
+    re-allocates the op mid-run (~15 s kernel re-compile). Padded multi-GPU graph mode only: at W = 1 (constant N)
+    the bigger node buffers cost ~0.4 ms at 16k. DYNAMIS_UMA_CAP_N_HEADROOM (edge_block) wins if set."""
+    from dynamis_model.comm.exchanger import PaddedGPUDirectExchanger
+
+    if isinstance(exchanger, PaddedGPUDirectExchanger) and "DYNAMIS_UMA_CAP_N_HEADROOM" not in _os.environ:
+        from dynamis_model.nnp.uma_fused import edge_block
+
+        return max(edge_block.CAP_N_HEADROOM, 1.5)
+    return None
+
+
+class _PrevalidatedAtomicData(AtomicData):
+    """AtomicData built by UMAModel.__call__ from tensors that are consistent by construction: no per-call
+    validate() (host syncs). Used on the fused_graph path only; everything else is fairchem's AtomicData."""
+
+    def validate(self):
+        pass
+
+
 class UMAModel(DynamisModel):
     def __init__(
         self,
@@ -862,16 +897,52 @@ class UMAModel(DynamisModel):
         device: str | torch.device | None = None,
         exchanger: Exchanger | type[Exchanger] | None = None,
         deterministic: bool = False,
+        fused: bool = False,
+        fused_graph: bool = False,
+        skin: float = 0.0,
+        graph_edge_pad: float = 1.01,
+        pad_halo: bool = True,
+        fp16_parts: str = "all,wig32",
     ):
         """deterministic: debug option. True -> bitwise reproducible energies and forces on one rank (call to call
         and process to process; fixed order for every fp32 scatter, fixed inductor reduction configs), at ~+16 %
         time and ~+12 % peak memory. False (default): only the free items (det_ops.DEFAULT_DET_ITEMS: fixed Wigner
         frame gamma = 0, fixed-order single-system sums); forces then vary from call to call within the TF32 noise
-        (see docs/uma_stock_changes.md)."""
+        (see docs/uma_stock_changes.md).
+
+        Options of the fused path (docs/uma_fused/README.md, "Switches"):
+
+        fused: fused UMA-s edge blocks (dynamis_model.nnp.uma_fused: FP16 operands / fp32 accumulation, CUDA-graph
+            capacity mode) + fairchem kernel patches; forces TF32 settings.
+        fused_graph: (with fused) capture the predict (forward + forces) as CUDA graph(s)
+            (dynamis_fused.graphed_uma_call): one whole-call graph on a single rank; on several ranks one graph per
+            segment between the halo pushes, which run eagerly in between (graphed_predict.PiecewiseGraph; any
+            exchanger). Call release_graphs() (or Simulator.close()) on every rank before
+            destroy_process_group(): on several ranks the graphs hold captured NCCL collectives.
+        skin: (fused_graph, one rank) Verlet skin in A of the reused neighbour list; 0 = rebuild every call.
+        graph_edge_pad: (fused_graph) edge capacity of the graph = graph_edge_pad * E.
+        pad_halo: (fused_graph, several ranks, default exchanger) PaddedGPUDirectExchanger with a capacity-padded
+            ghost block, halo rebuilds that fit keep the captured segments (False: GPUDirectExchanger, every halo
+            rebuild re-captures).
+        fp16_parts: (fused) FP16 GEMMs outside the edge op + exact Wigner, see fp16_patches.py; "off" = none.
+        """
         from dynamis_model.nnp import det_ops
 
         self.deterministic = bool(deterministic)
         self._det_items = frozenset(det_ops.ALL_DET_ITEMS if self.deterministic else det_ops.DEFAULT_DET_ITEMS)
+        self.fused = bool(fused)
+        self._fused_applied = False
+        self.fused_graph = bool(fused_graph) and self.fused
+        self._graphed = None
+        self.skin = float(skin)
+        self.graph_edge_pad = float(graph_edge_pad)
+        self.fp16_parts = fp16_parts
+        if self.fused:
+            # the fused path keeps bitwise repeatable calls / graph replays: its edge kernels have no atomics; add the
+            # two items that remove the remaining fp32 atomics of its non-fused parts (force scatter of the edge
+            # vectors, gate expansion). The backend item stays opt-in (deterministic=True): the fused path replaces
+            # the backend's node scatters it would make deterministic.
+            self._det_items = self._det_items | det_ops.FUSED_DET_ITEMS
         if isinstance(device, torch.device):
             self.device = (
                 device.type
@@ -881,6 +952,10 @@ class UMAModel(DynamisModel):
         self.global_rank = global_rank
         self.dataset = dataset
         inference_settings = guess_inference_settings(inference_settings)
+        if self.fused:
+            from dynamis_model.nnp.uma_fused.dynamis_fused import fused_inference_settings
+
+            inference_settings = fused_inference_settings(inference_settings)
         if overrides is None:
             overrides = {"backbone": {"model": "distributed_escnmd_backbone"}}
         elif "backbone" not in overrides:
@@ -916,15 +991,29 @@ class UMAModel(DynamisModel):
             self.main_model.backbone.enforce_max_neighbors_strictly
         )
 
+        # `exchanger` may be None (default: GPUDirectExchanger; PaddedGPUDirectExchanger for fused_graph on several
+        # ranks, see _default_exchanger), an Exchanger subclass or an instance.
+        # The padded default needs the world size: if the process group is not initialised yet, the choice is made
+        # by the first initialize_buffers (always after init_process_group, before any setup).
+        self._pad_halo_pending = False
         if exchanger is None:
-            self.exchanger: Exchanger = GPUDirectExchanger(
+            multi_rank = dist.is_available() and dist.is_initialized() and dist.get_world_size() > 1
+            self.exchanger: Exchanger = _default_exchanger(self.fused_graph, pad_halo, multi_rank)(
                 max_feature_dim=self.max_feature_dim
+            )
+            self._pad_halo_pending = (
+                self.fused_graph and pad_halo and not (dist.is_available() and dist.is_initialized())
             )
         elif isinstance(exchanger, type):
             self.exchanger = exchanger(max_feature_dim=self.max_feature_dim)
         else:
             self.exchanger = exchanger
         self.main_model.backbone._feature_exchanger = self.exchanger
+        # bumped by every initialize_buffers (a repartition / halo rebuild replaces the exchanger's index tensors and
+        # push targets, and may re-allocate its buffers, all baked into a whole-call CUDA graph) -> part of the graph key
+        self._buffers_epoch = 0
+        self._skin_nl = None    # SkinNeighborList (skin > 0)
+        self._skin_tok = None
 
     def _set_backbone_det_items(self, bb) -> None:
         inner = getattr(bb, "_orig_mod", bb)
@@ -954,12 +1043,36 @@ class UMAModel(DynamisModel):
         device: Literal["cuda", "cpu"] | None = None,
     ) -> None:
         device = device or self.device
+        if self._pad_halo_pending:
+            self._pad_halo_pending = False
+            if dist.get_world_size() > 1:
+                self.exchanger = _default_exchanger(True, True, True)(max_feature_dim=self.max_feature_dim)
         self.exchanger.setup_exchanger(
             feature_dim=self.max_feature_dim,
             partition_info=partition_info,
             device=device,
         )
         self.main_model.backbone._feature_exchanger = self.exchanger
+        # collective (initialize_buffers runs on every rank from Simulator.setup / sync_and_repartition /
+        # rebuild_halo) -> every rank re-captures its whole-call graph at the next call
+        # Padded exchangers: only a capacity re-allocation (their `generation`, also in the graph key)
+        # changes what a graph baked in; a halo rebuild that fits only rewrites index content in place -> no bump.
+        if not getattr(self.exchanger, "padded", False):
+            self._buffers_epoch += 1
+
+    def release_graphs(self) -> None:
+        """Drop the CUDA graph(s) of the call (and their private memory pool) before process teardown.
+
+        Call on every rank before dist.barrier() / destroy_process_group() (Simulator end, driver exit): on several
+        ranks the graphs hold captured NCCL kernels (balance_channels all_reduces)."""
+        g, self._graphed = self._graphed, None
+        if g is not None and torch.cuda.is_available():
+            torch.cuda.synchronize()
+            g.graph = g.out = g.static = g.inputs = None
+            del g
+            import gc
+            gc.collect()
+            torch.cuda.synchronize()
 
     def predict(
         self, data: AtomicData, undo_element_references: bool = True
@@ -989,6 +1102,13 @@ class UMAModel(DynamisModel):
                 patch_gate_activations(bb)
             if "backend" in self._det_items:
                 patch_execution_backend(bb)
+        if self.fused and not self._fused_applied:
+            # after _lazy_init: the MOLE merge replaced the backbone; before its first (compiled) call
+            from dynamis_model.nnp.uma_fused.dynamis_fused import enable_fused
+
+            enable_fused(self.predictor.model.module.backbone, fp16_parts=self.fp16_parts,
+                         n_headroom=_node_headroom(self.exchanger))
+            self._fused_applied = True
 
         # Handle single-atom systems (natoms==1 and pbc all False)
         # Skip this check if the model natively supports single atoms
@@ -1097,37 +1217,84 @@ class UMAModel(DynamisModel):
         if self.global_rank is None:
             self.global_rank = distributed_state.dist_env.global_rank
 
-        positions = self.exchanger.push(
-            local_mol_info.atom_positions, distributed_state
-        )
+        # one rank: the exchanger is an identity (Exchanger.feature_push_forward returns its input) -> skip the 2
+        # autograd pushes and the dummy-backward force pull (~0.6-1 ms host per call)
+        w1 = self.fused_graph and distributed_state.dist_env.world_size == 1
+        if w1:
+            positions = local_mol_info.atom_positions
+            atom_types = local_mol_info.atom_types.reshape(-1).long()
+        else:
+            positions = self.exchanger.push(
+                local_mol_info.atom_positions, distributed_state
+            )
 
-        atom_types = self.exchanger.push(
-            local_mol_info.atom_types, distributed_state
-        ).long()
+            atom_types = self.exchanger.push(
+                local_mol_info.atom_types, distributed_state
+            ).long()
 
         num_global = global_mol_info.num_atoms
         num_atoms = positions.shape[0]
         num_local = local_mol_info.num_atoms
         pbc = sim_config.pbc.unsqueeze(0)
         cell = sim_config.cell.unsqueeze(0)
-        with torch.no_grad():
-            edge_index, cell_offsets, _ = radius_graph_pbc_cuda(
-                data=type(
-                    "Data",
-                    (object,),
-                    {
-                        "pos": positions,
-                        "cell": cell,  # [1, 3, 3]
-                        "natoms": [num_atoms],
-                        "pbc": pbc,
-                    },
-                )(),
-                radius=sim_config.cutoff,
-                max_num_neighbors_threshold=self.max_num_neighbors,
-                enforce_max_neighbors_strictly=self.enforce_max_strictly,
-            )
+        # capacity-padded ghost block (PaddedGPUDirectExchanger): neighbour list on the REAL rows only, remapped to the
+        # padded layout; pad ghost rows get Z = 0 (element reference -1.4e-16 eV: the ghost-ref subtraction is
+        # unchanged to fp precision) and are no edge endpoint -> inert, zero gradient
+        pex = self.position_exchanger
+        real_rows = getattr(pex, "real_rows", None) if getattr(pex, "padded", False) else None
+        if real_rows is not None and real_rows.numel() == num_atoms:
+            real_rows = None      # no pad rows right now
+        if real_rows is not None:
+            atom_types = atom_types.index_fill(0, pex.pad_rows, 0)
+        use_skin = self.fused_graph and self.skin > 0 and real_rows is None and num_local == num_atoms
+        if use_skin:
+            # Verlet skin list (whole-call graph, one rank): the candidate list (cutoff + skin) is rebuilt only when an
+            # atom moved > skin / 2; per call a device-only compaction into a fixed-capacity padded list (one 3-scalar
+            # host read per call instead of radius graph + pad_edges)
+            if self._skin_nl is None:
+                from dynamis_model.nnp.uma_fused.dynamis_fused import SkinNeighborList
 
-        batch = torch.zeros(num_local, dtype=torch.long, device=device)
+                self._skin_nl = SkinNeighborList(sim_config.cutoff, self.skin, self.graph_edge_pad)
+            tok = (self._buffers_epoch, num_atoms, num_local)
+            if w1 and self._graphed is not None and self._skin_tok == tok:
+                out = self._skin_nl.fast_call(positions, cell, self._graphed, pbc, atom_types)   # prep + 1 sync + replay
+                if out is not None:
+                    return (out["energy"] * _EV_PER_A_TO_AMU_A_PER_FS2).detach(), (
+                        out["forces"] * _EV_PER_A_TO_AMU_A_PER_FS2).detach()
+            edge_index, cell_offsets, skin_cap, _ = self._skin_nl(positions, cell, pbc, atom_types)
+            self._skin_tok = tok   # fast path allowed from the next call on (same buffers epoch / atom counts)
+        else:
+            with torch.no_grad():
+                pos_g = positions if real_rows is None else positions.index_select(0, real_rows)
+                edge_index, cell_offsets, _ = radius_graph_pbc_cuda(
+                    data=type(
+                        "Data",
+                        (object,),
+                        {
+                            "pos": pos_g,
+                            "cell": cell,  # [1, 3, 3]
+                            "natoms": [pos_g.shape[0]],
+                            "pbc": pbc,
+                        },
+                    )(),
+                    radius=sim_config.cutoff,
+                    max_num_neighbors_threshold=self.max_num_neighbors,
+                    enforce_max_neighbors_strictly=self.enforce_max_strictly,
+                )
+                if real_rows is not None:
+                    edge_index = real_rows[edge_index]   # local rows map to themselves -> target grouping kept
+        prefiltered = self.fused_graph and num_local < num_atoms
+        if prefiltered:
+            # drop ghost-target edges here (eager, outside any CUDA graph) instead of the backbone's boolean mask
+            # (nonzero = host sync, not capturable); the backbone then skips its filter ("edges_local_only")
+            keep = edge_index[1] < num_local
+            edge_index, cell_offsets = edge_index[:, keep], cell_offsets[keep]
+        if self.fused:
+            # new neighbour list every call: one GPU re-pack of the fused blocks' topology per predict
+            from dynamis_model.nnp.uma_fused.dynamis_fused import new_topology
+
+            new_topology()
+
         datasets = self.dataset
         num_systems = 1   # one system (no host sync for batch.max() per call)
         if charge is None:
@@ -1135,14 +1302,17 @@ class UMAModel(DynamisModel):
         if spin is None:
             spin = torch.ones(num_systems, dtype=torch.long, device=device)
 
-        data = AtomicData(
+        # fused_graph: AtomicData.validate() = 3 host syncs + ~0.3 ms of asserts per call; the tensors built here
+        # are consistent by construction (the graph re-checks shapes / keys at capture) -> the subclass without it
+        data_cls = _PrevalidatedAtomicData if self.fused_graph else AtomicData
+        data = data_cls(
             positions,
             atom_types,
             cell,
             pbc,
             torch.tensor([num_atoms], dtype=torch.long, device=device),
             edge_index,
-            cell_offsets,  # fairchem convention: vec = pos[e0] - pos[e1] + off @ cell (radius_graph_pbc_cuda uses the same)
+            cell_offsets,   # fairchem convention: vec = pos[e0] - pos[e1] + off @ cell (radius_graph_pbc_cuda uses the same)
             torch.tensor([edge_index.shape[1]], dtype=torch.long, device=device),
             charge,
             spin,
@@ -1152,6 +1322,8 @@ class UMAModel(DynamisModel):
             dataset=datasets,
         )
         data["num_local"] = num_local
+        if prefiltered:
+            data["edges_local_only"] = 1
         data["num_global"] = torch.tensor([num_global], device=device)
         data.to(device)
 
@@ -1159,11 +1331,26 @@ class UMAModel(DynamisModel):
             # once: walking every module's _apply per call cost ~4 ms of host time at 2k atoms
             self.predictor.move_to_device()
             self._moved_to_device = True
-        pred = self.predict(data)
+        if self.fused_graph:
+            if self._graphed is None:
+                from dynamis_model.nnp.uma_fused.dynamis_fused import graphed_uma_call
 
-        energy = pred[f"{datasets}_energy"] * _EV_PER_A_TO_AMU_A_PER_FS2
-        forces = pred[f"{datasets}_forces"] * _EV_PER_A_TO_AMU_A_PER_FS2
+                # several ranks: graph segments between the halo pushes, the pushes eager (their host-side state,
+                # e.g. GPUDirectExchanger's generation counter, stays live; a whole-call capture would freeze it).
+                # Drivers must call release_graphs() before destroy_process_group() (captured NCCL collectives).
+                multi_rank = distributed_state.dist_env.world_size > 1
+                self._graphed = graphed_uma_call(self, pad=self.graph_edge_pad, piecewise=multi_rank)
+            self._graphed.prepadded = skin_cap if use_skin else None
+            out = self._graphed(data)   # graph-owned outputs: the products below are fresh tensors
+            energy = out["energy"] * _EV_PER_A_TO_AMU_A_PER_FS2
+            forces = out["forces"] * _EV_PER_A_TO_AMU_A_PER_FS2
+        else:
+            pred = self.predict(data)
+            energy = pred[f"{datasets}_energy"] * _EV_PER_A_TO_AMU_A_PER_FS2
+            forces = pred[f"{datasets}_forces"] * _EV_PER_A_TO_AMU_A_PER_FS2
 
+        if w1:
+            return energy.detach(), forces.detach()
         dummy_local = torch.zeros((num_local, 3), device=device, requires_grad=True)
         dummy_full = self.exchanger.push(dummy_local, distributed_state)
         dummy_full.backward(forces)

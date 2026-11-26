@@ -41,7 +41,8 @@ CAPTURE_TOKEN = [None]
 GEO_STATS = {"hit": 0, "miss": 0}
 
 CAP_HEADROOM = float(os.environ.get("DYNAMIS_UMA_CAP_HEADROOM", "1.15"))
-# node-capacity headroom: multi-GPU MD regrows the padded ghost capacity (~+10 %); uma.py raises it to 1.5 there
+# default node-capacity headroom; FusedEdgeBlock(n_headroom=...) overrides it (UMAModel passes 1.5 for fused_graph on
+# several ranks with the padded halo: multi-GPU MD regrows the padded ghost capacity, ~+10 %)
 CAP_N_HEADROOM = float(os.environ.get("DYNAMIS_UMA_CAP_N_HEADROOM", str(CAP_HEADROOM)))
 _CAP = {}                  # device -> shared capacity state (topology + per-edge buffer sizes)
 
@@ -64,13 +65,14 @@ _REGISTRY = []
 class FusedEdgeBlock:
     """One fused UMA-s edge-wise block (cap mode). ``op`` is the only entry point."""
 
-    def __init__(self, w: EdgeBlockWeights, W_last, b_last, device="cuda"):
+    def __init__(self, w: EdgeBlockWeights, W_last, b_last, device="cuda", n_headroom: float | None = None):
         from dynamis_model.nnp.uma_fused import check_available
         check_available()
         from dynamis_model.nnp.uma_fused.k0r_cute import permute_w
         from dynamis_model.nnp.uma_fused.k1_cute import K1
         from dynamis_model.nnp.uma_fused.s1_mma import S1Weights, dh_perm_weights
         self.device = dev = torch.device(device)
+        self.n_headroom = CAP_N_HEADROOM if n_headroom is None else float(n_headroom)   # node capacity = N * this
         assert tuple(W_last.shape) == (1536, 128) and tuple(b_last.shape) == (1536,)
         self.C, self.H = w.C, w.H
 
@@ -103,18 +105,20 @@ class FusedEdgeBlock:
 
 
 # ------------------------------------------------------------------------------------------------ capacity topology
-def _cap_topology(dev, edge_index, N):
+def _cap_topology(dev, edge_index, N, n_headroom=None):
     from dynamis_model.nnp.uma_fused.gpu_pack import GPUTopology, pack_node_tiles_gpu
     E = edge_index.shape[1]
     cs = _CAP.get(dev)
     if cs is None or E > cs["E_cap"] or N > cs["N_cap"]:
         E_cap = int(E * CAP_HEADROOM) + 1
-        N_cap = int(N * CAP_N_HEADROOM) + 1
+        if n_headroom is None:
+            n_headroom = cs["n_headroom"] if cs is not None else CAP_N_HEADROOM
+        N_cap = int(N * n_headroom) + 1
         # (re)allocation only: pack once at a safe capacity (<= one tile per segment) and read the tile count
         # (the only host sync of the capacity path); tile capacity = measured tiles * headroom
         T = int(pack_node_tiles_gpu(edge_index[1], N + 1, seg_cap=N)[3][0])
         tile_cap = int(T * CAP_HEADROOM) + 1
-        cs = dict(E_cap=E_cap, N_cap=N_cap, gen=(cs["gen"] + 1 if cs else 0),
+        cs = dict(E_cap=E_cap, N_cap=N_cap, n_headroom=n_headroom, gen=(cs["gen"] + 1 if cs else 0),
                   topo=GPUTopology(tile_cap, N_cap, dev), ei=None, ver=None, ep=None, pending=None, upd=0,
                   geo=None)
         _CAP[dev] = cs
@@ -259,7 +263,7 @@ def _fwd_body(blk, gs):
 def _fwd(blk, x, edge_index, wigner, wigner_inv_env, h):
     dev = blk.device
     N, E = x.shape[0], edge_index.shape[1]
-    cs = _cap_topology(dev, edge_index, N)
+    cs = _cap_topology(dev, edge_index, N, blk.n_headroom)
     topo = cs["topo"].d
     geo = _cap_geo(cs, wigner, wigner_inv_env)
     gs = blk._gs

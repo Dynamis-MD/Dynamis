@@ -1,7 +1,7 @@
 # Fused UMA-s path (`dynamis_model.nnp.uma_fused`)
 
 Fused CUDA / CuTe-DSL kernels for the edge-wise blocks of fairchem's UMA-s (`uma-s-1p2`) and the integration that runs
-the whole UMA call (forward + forces) as one CUDA graph. Inference only, Blackwell (sm_100: B200 / GB200) only.
+the UMA call (forward + forces) as CUDA graphs. Inference only, Blackwell (sm_100: B200 / GB200) only.
 
 The package itself only provides the kernels and the `FusedEdgeBlock` op; nothing imports it by default.
 `UMAModel` wires it in through two opt-in switches (added with the UMA integration):
@@ -9,7 +9,7 @@ The package itself only provides the kernels and the `FusedEdgeBlock` op; nothin
 | switch | what it does |
 |---|---|
 | `fused=True` | replaces each `Edgewise` block (and the edge-degree embedding, the l=2 Wigner) with the fused ops below; the model still runs op by op (eager / `torch.compile`) |
-| `fused_graph=True` | (only together with `fused=True`) additionally captures the whole UMA call (forward + forces) as CUDA graph(s) with fixed capacities, which removes the host / launch overhead that dominates small systems |
+| `fused_graph=True` | (only together with `fused=True`) additionally captures the UMA call (forward + forces) as CUDA graphs with fixed capacities, which removes the host / launch overhead that dominates small systems: one graph for the whole call on one rank, one graph per segment between the halo exchanges on several ranks (section 3) |
 
 ```python
 from dynamis_model.nnp import UMAModel
@@ -32,8 +32,7 @@ stock fairchem path, `UMAModel(fused=False)` (the default), which is also the re
 | l = 2 Wigner einsum (a TF32 GEMM under `allow_tf32`) | exact fp32 Triton fwd / bwd custom op `dynamis_fused::wigner_l2` | `wigner_l2.py` |
 | RMS-norm SH, SpectralAtomwise gate | broadcast form / 2-D GEMM | `fairchem_patches.py` |
 | radial MLP fc1 / fc2, EDE rad_func, node FFN GEMMs | FP16 operands, fp32 accumulation | `fp16_patches.py` |
-| gate expansion | deterministic (no atomics in the backward) | `nnp/det_ops.py` |
-| whole `UMAModel.__call__` predict | one CUDA graph, edges padded to a capacity | `graphed_predict.py`, `dynamis_fused.graphed_uma_call` |
+| `UMAModel.__call__` predict | one CUDA graph (one rank) or graph segments between eager halo pushes (several ranks), edges padded to a capacity | `graphed_predict.py`, `dynamis_fused.graphed_uma_call` |
 
 ## 2. The edge-block op
 
@@ -74,14 +73,50 @@ CuTe kernels are compiled per shape (`common.KERNELS`, shared by the 4 blocks; f
 ## 3. Capacity mode and CUDA graphs
 
 All kernel shapes and buffer addresses depend on a capacity, not on the current graph: E_cap = 1.15 E, N_cap = 1.15 N
-(`DYNAMIS_UMA_CAP_HEADROOM`, `DYNAMIS_UMA_CAP_N_HEADROOM`; uma.py raises the node headroom to 1.5 for multi-GPU
-padded halos), tile capacity = 1.15 x the measured tile count. A new neighbour list (`dynamis_fused.new_topology()`
+(`DYNAMIS_UMA_CAP_HEADROOM`, `DYNAMIS_UMA_CAP_N_HEADROOM`; UMAModel passes a node headroom of 1.5 to the fused blocks
+(`enable_fused(n_headroom=...)`) with the padded halo on several ranks), tile capacity = 1.15 x the measured tile count. A new neighbour list (`dynamis_fused.new_topology()`
 bumps an epoch; otherwise detected by tensor identity) is re-packed in place on the GPU; the block graphs are replayed
 unchanged. E > E_cap or N > N_cap re-allocates (new generation: re-compile + re-capture). Tile-capacity overflow and
 too-high degrees are flagged on the device and checked lazily at the next rebuild (`OverflowError` / `ValueError`).
 The packed Wigner matrices are shared by the 4 blocks of a predict (`_cap_geo`).
-Inside an outer capture (`graphed_predict`, whole-call graph) the blocks record their kernels directly.
+Inside an outer capture (`graphed_predict`: whole-call graph or segment) the blocks record their kernels directly.
 Large systems (> 1M packed edges) share one graph memory pool (`DYNAMIS_UMA_SHARED_POOL`).
+
+### Graphs of the UMA call (`fused_graph=True`)
+
+* **One rank: one CUDA graph** for the whole predict (compiled forward, fused ops, autograd forces, denorm /
+  element references; `graphed_predict.GraphedPredict`). Edges are padded to E_cap = `graph_edge_pad` x E with
+  zero-contribution self-loops, so a new neighbour list is re-packed in place and the graph replayed; re-capture
+  only when E > E_cap or the atom count changes. Optional Verlet skin list (`skin`).
+* **Several ranks: piecewise graphs** (`graphed_predict.PiecewiseGraph`, chosen automatically from the world size).
+  The predict contains halo pushes (UMA-s: 5 in the forward, 5 in their backward). A whole-call capture would freeze
+  the exchanger's host-side state into the graph: `GPUDirectExchanger` waits for its peers on a host-side generation
+  counter, so from the 2nd replay on a late peer's ghost rows would be read stale. Instead every push is a graph
+  break: one graph per segment between the pushes (11 for UMA-s, one private memory pool), the pushes run eagerly
+  between the segment replays with their live state, so any exchanger works. Only shapes / addresses and the
+  `balance_channels` NCCL all_reduces are in the graphs; a re-capture happens on all ranks at the same call (one
+  all_reduce of the "must re-capture" flag per call). Cost vs. one whole-call graph with a replay-safe exchanger
+  (2 GPUs): +0.0 ms / call at 2k atoms, +0.6 ms at 16k (the eager pushes), same memory; forces equal to 2-3e-4
+  relative, energy bitwise; a deliberately delayed peer gives bitwise identical forces.
+* **Capture mode `relaxed`** for the segments: autograd runs the backward on its own device thread, so the
+  backward segments are begun and ended on that thread while the first and the forward segments belong to the
+  caller's thread. The default (`global`) and `thread_local` modes refuse ending a capture from another thread
+  (`cudaErrorStreamCaptureWrongThread`). Relaxed mode does not flag unsafe CUDA calls made by other threads during a
+  segment capture; nothing else uses the GPU during a Dynamis predict.
+* **Halo padding**: the default exchanger with `fused_graph` on several ranks is `PaddedGPUDirectExchanger`
+  (`pad_halo=True`): rows [local | ghosts | pad], capacity n_local + 1.3 n_ghost + 16, kept while n_local is
+  unchanged and the ghosts fit; pad rows get atom type 0 and no edges. A halo rebuild that fits keeps the captured
+  segments, otherwise the capacity grows and all ranks re-capture.
+  A halo rebuild re-runs `GPUDirectExchanger.setup_exchanger`, which keeps its Fabric / IPC buffers and the peer
+  mappings while the new halo fits their capacity (over-allocated by `buffer_growth_factor`) and only swaps the
+  offsets and push targets: ~0.6 ms at 2 ranks (16k atoms, MD with a rebuild every ~7 steps: `initialize_buffers`
+  median 0.6 ms of a 4.0 ms rebuild; 4 ranks not re-measured). Before the reuse every rebuild did an IPC handle
+  all_gather and opened every peer's buffers: ~4-5 ms at 2 ranks, ~21-22 ms at 4 ranks.
+  `PaddedGPUDirectExchanger` takes the same constructor arguments (`backend`, `buffer_growth_factor`).
+* The exchanger's `feature_push_forward` / `feature_push_backward` are never compiled (`@torch.compiler.disable`):
+  inductor rewrote an in-place write into a peer-mapped buffer as a copy of the whole peer buffer (cross-GPU race,
+  NaN). `GraphedPredict` raises on an empty neighbour list (typically non-finite positions after a NaN step) and on a
+  non-finite result at (re-)capture.
 
 ## 4. Precision
 
@@ -89,34 +124,40 @@ FP16 operands with fp32 accumulation everywhere in the edge block (same mantissa
 sigmoid / SiLU, rotations, reductions and the radial bias in fp32.
 * Op vs fp64 reference (synthetic weights, `tests/uma_fused/test_uma_fused_edge_block.py`): output 6.3e-4,
   dx 7.3e-4, dD 7.4e-4, dDinv 7.4e-4, dh 7.1e-4 relative.
-* Whole model, CH4/O2 mixed (W = 1, fused graph, FP64 energy head) vs an FP32 reference: forces 1.48e-3 relative
+* Whole model, CH4/O2 mixed (W = 1, fused graph) vs an FP32 reference: forces 1.48e-3 relative
   (2k and 16k), energy -0.14 eV (2k) / -1.04 eV (16k, -6.5e-5 eV/atom). Stock TF32 path: forces 1.4-1.5e-3.
 * Wigner l = 2: exact fp32 (max abs 1e-7 vs fp64); EDE: fp32 FMAs (1e-7).
 
 ## 5. Determinism
 
-No atomics and fixed reduction orders in every kernel -> the op is bitwise reproducible (tested). The whole model is
-bitwise reproducible run to run and across processes when the torch.compile / inductor cache is shared
-(`dynamis_model/compile_cache.py`, default `~/.cache/dynamis/inductor`): inductor picks Triton reduction configs by
-timing, and two processes that autotune independently differ by ~5e-4 in the forces. Do not let processes that
-compile a different structure of the same size class populate the cache concurrently with a production run.
-`configure_compile_cache()` also turns off inductor's `dynamic_scale_rblock`: it picks between two reduction block
-sizes by timing at the first launch of each process, uncached, so processes could sum in different orders (forces
-2.5e-4 apart at 2k atoms); `DYNAMIS_INDUCTOR_SCALE_RBLOCK=1` restores torch's default.
+No atomics and fixed reduction orders in every kernel -> the op is bitwise reproducible (tested). The rest of the
+model is made reproducible by the stock-path changes (`docs/uma_stock_changes.md`): a fixed per-edge rotation frame (roll angle 0 instead of fairchem's random one), edge
+vectors through `det_ops.pos_diff` (sorted, not atomic, force accumulation), the deterministic gate expansion,
+fixed-order sums in `balance_channels` and the element references.
 
-## 6. Switches (defaults in brackets)
+## 6. Switches
 
-| env | effect |
-|---|---|
-| `DYNAMIS_UMA_FUSED` [0] | `UMAModel(fused=...)` default |
-| `FP16_PARTS` [`all,wig32`] | FP16 non-edge GEMMs + exact Wigner; `off` = fairchem precision outside the edge op |
-| `DYNAMIS_DET_GATE` [1] | deterministic gate expansion |
-| `DYNAMIS_UMA_CAP_HEADROOM` / `_CAP_N_HEADROOM` [1.15] | edge / tile / node capacity headroom |
-| `DYNAMIS_UMA_SHARED_POOL` [auto] | one graph pool for all blocks above `DYNAMIS_UMA_SHARED_POOL_MIN_EP` [1e6] packed edges |
-| `DYNAMIS_UMA_GRAPH_PAD` [1.01] | whole-call graph: edge padding factor |
+`UMAModel` arguments (no environment fallbacks: the benchmark drivers read their own env / CLI switches and pass
+them). With `fused_graph` on several ranks call `UMAModel.release_graphs()` (or `Simulator.close()`) on every rank
+before `destroy_process_group()`: the graphs hold captured NCCL collectives and the teardown hangs while they are alive.
 
-`enable_fused` warns when an environment variable of a removed kernel variant is set (`RAD_FOLD`, `DYNAMIS_UMA_K1`,
-`S1_IMPL`, `DYNAMIS_UMA_PACK_CHUNK`, ...); these have no effect.
+| argument | env | default | effect |
+|---|---|---|---|
+| `fused` | - | `False` | fused edge blocks + fairchem patches (forces TF32 settings) |
+| `fused_graph` | - | `False` | with `fused`: CUDA graphs of the call, one whole-call graph on one rank, piecewise on several (section 3) |
+| `skin` | - | `0` | whole-call graph, one rank: Verlet skin (A) of the reused neighbour list; 0 = rebuild every call |
+| `graph_edge_pad` | - | `1.01` | whole-call graph: edge capacity = pad x E |
+| `pad_halo` | - | `True` | `fused_graph`, several ranks, default exchanger: `PaddedGPUDirectExchanger` (capacity-padded ghost block, halo rebuilds that fit keep the graph segments); `False` = `GPUDirectExchanger` |
+| `fp16_parts` | - | `"all,wig32"` | FP16 GEMMs outside the edge op (`rad1,rad2,ede,node` = `all`) + exact fp32 l = 2 Wigner (`wig32`); `"off"` = fairchem precision outside the edge op |
+
+Environment only (read once at import):
+
+| env | default | effect |
+|---|---|---|
+| `DYNAMIS_UMA_CAP_HEADROOM` | `1.15` | fused op: edge and tile capacity headroom |
+| `DYNAMIS_UMA_CAP_N_HEADROOM` | `= CAP_HEADROOM` (UMAModel passes 1.5 with `pad_halo` on several ranks unless set) | fused op: node capacity headroom (`enable_fused(n_headroom=...)` overrides it) |
+| `DYNAMIS_UMA_SHARED_POOL` | `auto` | one CUDA-graph pool for all blocks above `DYNAMIS_UMA_SHARED_POOL_MIN_EP` [1e6] packed edges (`1` always, `0` never) |
+| `DYNAMIS_DATA_DIR`, `DYNAMIS_TEST_LARGE` | - | tests: structure directory; `1` runs the 32k-atom test |
 
 ## 7. Performance (GB200, one GPU, CH4/O2 mixed, `benchmarks/uma_fused/dist_bench.py --fused --graph`)
 
@@ -124,8 +165,8 @@ sizes by timing at the first launch of each process, uncached, so processes coul
 |---|---|---|---|
 | 2k atoms | 69k | 12.1-13.1 | ~23 |
 | 16k atoms | 558k | 50.1-52.6 | - |
-Per-call time includes the neighbour list and host work (median of 20 calls; +-1 ms with other jobs on the node);
-the graph replay alone is ~7.3 ms (2k) / ~44.6 ms (16k). K2 alone (16k-like synthetic graph, 4,877 tiles): 0.99 ms.
+Per-call time includes the neighbour list and host work (median of 20 calls; +-1 ms with other jobs on the node).
+K2 alone (16k-like synthetic graph, 4,877 tiles): 0.99 ms.
 
 ## 8. Tests
 
@@ -150,9 +191,9 @@ the graph replay alone is ~7.3 ms (2k) / ~44.6 ms (16k). K2 alone (16k-like synt
 | `k2_cute.py` | 588 | K2 (CuTe): gate, conv2, inverse rotation, node reduction |
 | `s1_mma.py` | 456 | S0 (Triton + cuBLAS) + S1 (generated CUDA, mma.sync) |
 | `node_geo_cu.py` | 251 | S3 (generated CUDA): dx, dD, d radial |
-| `edge_block.py` | 399 | `FusedEdgeBlock`: capacity state, CUDA graphs, custom ops, backward glue |
-| `dynamis_fused.py` | 393 | `enable_fused`, UMA adaptor, skin neighbour list, whole-call graph entry |
+| `edge_block.py` | 401 | `FusedEdgeBlock`: capacity state, CUDA graphs, custom ops, backward glue |
+| `dynamis_fused.py` | 381 | `enable_fused`, UMA adaptor, skin neighbour list, graph entry |
 | `fairchem_patches.py` | 153 | radial fold, RMS-norm / gate / EDE patches of the fairchem backbone |
-| `fp16_patches.py` | 151 | FP16 GEMMs outside the edge op, exact Wigner switch |
-| `graphed_predict.py` | 343 | whole-predict CUDA graph with padded edges |
+| `fp16_patches.py` | 153 | FP16 GEMMs outside the edge op, exact Wigner switch |
+| `graphed_predict.py` | 412 | whole-predict and piecewise CUDA graphs with padded edges |
 
