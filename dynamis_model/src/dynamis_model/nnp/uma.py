@@ -42,6 +42,7 @@ from dynamis_state import (
 # existing `from dynamis_model.nnp.uma import _EV_PER_A_TO_AMU_A_PER_FS2` keeps
 # resolving to the one definition in dynamis_model.units.
 from dynamis_model.units import EV_PER_A_TO_AMU_A_PER_FS2
+from dynamis_model.nnp.det_ops import DEFAULT_DET_ITEMS
 
 import inspect as _inspect
 
@@ -63,6 +64,7 @@ def balance_channels_batched(
     end_idx: int,
     num_local: int,
     target_offset: float = 0.0,
+    fixed_order_sum: bool = True,
 ) -> torch.Tensor:
     out_emb = emb.clone()
     num_systems = len(natoms_global)
@@ -70,10 +72,16 @@ def balance_channels_batched(
 
     channels_to_balance_local = emb[:num_local, 0, start_idx:end_idx]
 
-    system_sums = torch.zeros(
-        num_systems, n_channels, device=emb.device, dtype=emb.dtype
-    )
-    system_sums.index_add_(0, batch[:num_local], channels_to_balance_local)
+    if num_systems == 1 and fixed_order_sum:
+        # plain column sum: fixed reduction order (index_add_ into one row = fp32 atomics in eager AND under inductor
+        # -> ~1e-7 run-to-run noise after every block, amplified to ~6e-4 in the forces by the TF32/FP16 roundings
+        # downstream)
+        system_sums = channels_to_balance_local.sum(0, keepdim=True)
+    else:
+        system_sums = torch.zeros(
+            num_systems, n_channels, device=emb.device, dtype=emb.dtype
+        )
+        system_sums.index_add_(0, batch[:num_local], channels_to_balance_local)
 
     if dist.is_initialized() and dist.get_world_size() > 1:
         system_sums = dist_nn.all_reduce(system_sums, op=torch.distributed.ReduceOp.SUM)
@@ -96,6 +104,17 @@ def balance_channels_batched(
 
 @registry.register_model("distributed_escnmd_backbone")
 class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
+    # determinism items of the backbone (det_ops.DET_ITEMS; set per instance by UMAModel via set_det_items)
+    _det_gamma0 = "gamma0" in DEFAULT_DET_ITEMS
+    _det_pos_diff = "pos_diff" in DEFAULT_DET_ITEMS
+    _det_fixed_sums = "fixed_sums" in DEFAULT_DET_ITEMS
+
+    def set_det_items(self, items) -> None:
+        """the backbone part of UMAModel's determinism items (plain bools: cheap dynamo guards)"""
+        self._det_gamma0 = "gamma0" in items
+        self._det_pos_diff = "pos_diff" in items
+        self._det_fixed_sums = "fixed_sums" in items
+
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
         # Initialize exchanger with None, will be updated in initialize_buffers
@@ -111,6 +130,34 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
     def set_profiler(self, profiler):
         """Set profiler for detailed model timing."""
         self.profiler = profiler
+
+    def _get_rotmat_and_wigner(self, edge_distance_vecs):
+        """fairchem draws a RANDOM roll angle gamma per edge on every call (torch.rand in axis_angle_wigner_hybrid /
+        init_edge_rot_euler_angles; meant for SO(2) data augmentation in training). The model is exactly invariant to
+        gamma, but numerically (TF32 / FP16 GEMMs) every call then sees a different per-edge frame: energies / forces
+        change by ~7e-4 rel (forces) from call to call and process to process, for the stock and the fused path.
+        Dynamis uses gamma = 0 (det item "gamma0", on by default; free): a deterministic frame, and forces that are
+        the exact gradient of ONE energy surface. This deviates from fairchem's inference (random roll per call); with
+        _det_gamma0 = False fairchem's method is used."""
+        if not self._det_gamma0:
+            return super()._get_rotmat_and_wigner(edge_distance_vecs)
+        gamma = edge_distance_vecs.new_zeros(edge_distance_vecs.shape[0])
+        if self.use_quaternion_wigner:
+            from fairchem.core.models.uma.common.quaternion import wigner_d_hybrid as _wh
+            with record_function("obtain rotmat wigner quaternion"):
+                return _wh.axis_angle_wigner_hybrid(
+                    edge_distance_vecs,
+                    self.lmax,
+                    gamma=gamma,
+                    coeffs=self.wigner_data.coeffs,
+                    U_blocks=self.wigner_data.U_blocks,
+                    custom_kernels=self.wigner_data.custom_kernels,
+                )
+        from fairchem.core.models.uma.common.rotation import eulers_to_wigner, init_edge_rot_euler_angles
+        Jd_buffers = [getattr(self, f"Jd_{l}").type(edge_distance_vecs.dtype) for l in range(self.lmax + 1)]
+        _, mbeta, malpha = init_edge_rot_euler_angles(edge_distance_vecs)   # its random roll is discarded
+        wigner = eulers_to_wigner((-gamma, mbeta, malpha), 0, self.lmax, Jd_buffers)
+        return wigner, torch.transpose(wigner, 1, 2).contiguous()
 
     def on_predict_check(self, data) -> None:
         """fairchem's merged-MOLE check compares the composition of THIS call's atoms with the one the model was merged
@@ -240,6 +287,7 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
                 end_idx=self.charge_channel_end,
                 num_local=self.num_local,
                 target_offset=0.0,
+                fixed_order_sum=self._det_fixed_sums,
             )
         if self.spin_channel_end > self.spin_channel_start:
             x_message_prime = balance_channels_batched(
@@ -251,6 +299,7 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
                 end_idx=self.spin_channel_end,
                 num_local=self.num_local,
                 target_offset=1.0,
+                fixed_order_sum=self._det_fixed_sums,
             )
         return x_message_prime
 
@@ -288,6 +337,17 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
             self.profiler.start("generate_graph")
         with record_function("generate_graph"):
             graph_dict = self._generate_graph(data_dict)
+            if (self._det_pos_diff and not self.otf_graph and len(data_dict["natoms"]) == 1
+                    and graph_dict["edge_index"] is data_dict["edge_index"]):
+                # same edge vectors as fairchem's external-graph branch, but through dynamis::pos_diff, whose backward
+                # (the forces) is a deterministic sorted accumulation instead of inductor's fp32 atomic scatter;
+                # fairchem's own vec is then dead code (eliminated under compile)
+                from dynamis_model.nnp.det_ops import pos_diff
+                ei = data_dict["edge_index"]
+                shifts = data_dict["cell_offsets"].to(data_dict["cell"].dtype) @ data_dict["cell"].squeeze(0)
+                vec = pos_diff(data_dict["pos"], ei[0], ei[1]) + shifts
+                graph_dict["edge_distance_vec"] = vec
+                graph_dict["edge_distance"] = torch.linalg.norm(vec, dim=-1, keepdim=False)
         if self.profiler:
             self.profiler.stop("generate_graph")
 
@@ -735,7 +795,17 @@ class UMAModel(DynamisModel):
         overrides: dict | None = None,
         device: str | torch.device | None = None,
         exchanger: Exchanger | type[Exchanger] | None = None,
+        deterministic: bool = False,
     ):
+        """deterministic: debug option. True -> bitwise reproducible energies and forces on one rank (call to call
+        and process to process; fixed order for every fp32 scatter, fixed inductor reduction configs), at ~+16 %
+        time and ~+12 % peak memory. False (default): only the free items (det_ops.DEFAULT_DET_ITEMS: fixed Wigner
+        frame gamma = 0, fixed-order single-system sums); forces then vary from call to call within the TF32 noise
+        (see docs/uma_stock_changes.md)."""
+        from dynamis_model.nnp import det_ops
+
+        self.deterministic = bool(deterministic)
+        self._det_items = frozenset(det_ops.ALL_DET_ITEMS if self.deterministic else det_ops.DEFAULT_DET_ITEMS)
         if isinstance(device, torch.device):
             self.device = (
                 device.type
@@ -755,6 +825,7 @@ class UMAModel(DynamisModel):
             model_name, inference_settings, overrides, self.device
         )
         self.main_model = self.predictor.model.module
+        self._set_backbone_det_items(self.main_model.backbone)
         self.main_model.output_heads["energyandforcehead"].head = MaskedHeadWrapper(
             self.main_model.output_heads["energyandforcehead"].head
         )
@@ -784,6 +855,20 @@ class UMAModel(DynamisModel):
             self.exchanger = exchanger
         self.main_model.backbone._feature_exchanger = self.exchanger
 
+    def _set_backbone_det_items(self, bb) -> None:
+        inner = getattr(bb, "_orig_mod", bb)
+        if isinstance(inner, DistributedESCNMDBackbone):
+            inner.set_det_items(self._det_items)
+
+    def _compile_context(self):
+        """deterministic + compile: reduction configs by a fixed rule, not by timing (compiled forces equal from
+        process to process), scoped to this model's calls (they compile and recompile inside predict)"""
+        if "inductor" in self._det_items and self.predictor.inference_settings.compile:
+            from dynamis_model.nnp.det_ops import fixed_inductor_reduction_configs_patch
+
+            return fixed_inductor_reduction_configs_patch()
+        return nullcontext()
+
     @property
     def position_exchanger(self) -> Exchanger:
         return self.exchanger
@@ -808,6 +893,10 @@ class UMAModel(DynamisModel):
     def predict(
         self, data: AtomicData, undo_element_references: bool = True
     ) -> dict[str, torch.tensor]:
+        with self._compile_context():
+            return self._predict(data, undo_element_references)
+
+    def _predict(self, data: AtomicData, undo_element_references: bool) -> dict[str, torch.tensor]:
         if not self.predictor.lazy_model_intialized:
             self.predictor._lazy_init(data)
             # fairchem's prepare_for_inference binds eSCNMDMoeBackbone.on_predict_check onto the merged backbone
@@ -820,6 +909,15 @@ class UMAModel(DynamisModel):
                 inner.on_predict_check = types.MethodType(DistributedESCNMDBackbone.on_predict_check, inner)
                 if inner is not bb:
                     bb.on_predict_check = inner.on_predict_check
+            # after _lazy_init (the MOLE merge replaced the backbone), before its first (compiled) call
+            self._set_backbone_det_items(bb)
+            # deterministic: no fp32 atomics left in the forward or backward (per-instance patches, see det_ops)
+            from dynamis_model.nnp.det_ops import patch_execution_backend, patch_gate_activations
+
+            if "gate" in self._det_items:
+                patch_gate_activations(bb)
+            if "backend" in self._det_items:
+                patch_execution_backend(bb)
 
         # Handle single-atom systems (natoms==1 and pbc all False)
         # Skip this check if the model natively supports single atoms
@@ -893,9 +991,16 @@ class UMAModel(DynamisModel):
                     pred_output[task_name]
                 ).all(), f"NaNs/Infs found in prediction for task {task_name}.{task.property}"
             if undo_refs and task.element_references is not None:
-                pred_output[task_name] = task.element_references.undo_refs(
-                    data, pred_output[task_name]
-                )
+                er = task.element_references
+                if ("fixed_sums" in self._det_items and len(data.natoms) == 1
+                        and isinstance(getattr(er, "element_references", None), torch.Tensor)):
+                    # single system: plain fixed-order sum (fairchem's scatter_reduce into one row = fp64 atomics,
+                    # ~5e-10 eV run-to-run energy noise). Same refs (all rows incl. ghosts).
+                    with torch.autocast(er.element_references.device.type, enabled=False):
+                        refs = er.element_references[data["atomic_numbers_full"]].sum().view(1)
+                    pred_output[task_name] = pred_output[task_name] + refs
+                else:
+                    pred_output[task_name] = er.undo_refs(data, pred_output[task_name])
                 ghost_z = data["atomic_numbers_full"][data["num_local"] :]
                 ghost_refs_energy = task.element_references.element_references[
                     ghost_z
