@@ -45,6 +45,14 @@ class DynamisModel(ABC):
 
 The C++ extension (`dynamis_model_impl`) will house the low-level distributed communication primitives for step 1. The energy evaluation (step 2) and autograd (step 3) are pure Python / PyTorch.
 
+### GPUDirectExchanger re-setups
+
+In MD, `GPUDirectExchanger.setup_exchanger` runs on every halo rebuild. To keep that cheap, the transport (send/receive buffers, sync counters, peer mappings) is reused across re-setups:
+
+- **Capacity headroom.** The full setup allocates buffers for `ceil(capacity_headroom * need) + 64` rows, where `need` is the largest per-rank row count (`capacity_headroom` is a constructor argument, default `1.25`). A later re-setup does a single small all-gather of the new sizes. While every rank's new halo still fits, it only swaps the offsets, send indices and push targets. If the halo overflows on any rank, if `max_feature_dim` gets wider, or if the rank, world size or device changes, all ranks fall back to the full teardown + reallocation + handle exchange. That full path then sizes the buffers with fresh headroom. Raise `capacity_headroom` if the halo grows a lot between rebuilds (`n_full_setups` / `n_reused_setups` count both paths). Lower it to save memory.
+- **Counter wrap.** The push handshake uses a uint32 generation count that only the full path resets. Once the count reaches `counter_reset_threshold` (2^31), the next re-setup takes the full path, so the count cannot wrap while re-setups happen at least every 2^31 pushes.
+- **`DYNAMIS_EXCHANGER_REUSE=0`** turns reuse off and restores the old behaviour: exact-size buffers and the full path on every call. The setting must be the same on all ranks.
+
 ---
 
 ## Installation

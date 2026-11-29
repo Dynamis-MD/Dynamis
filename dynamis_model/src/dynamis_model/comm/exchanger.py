@@ -393,9 +393,18 @@ class GPUDirectExchanger(Exchanger):
     mappings stay; only a capacity overflow, a wider ``max_feature_dim`` or a new
     rank/world/device does the full teardown + handle exchange. Set
     ``DYNAMIS_EXCHANGER_REUSE=0`` to force the full path on every call.
+
+    The push handshake waits on a uint32 generation count (``cuStreamWaitValue32`` GEQ)
+    that only a full setup resets. Once it reaches ``counter_reset_threshold`` (2**31)
+    the next re-setup takes the full path, which re-creates the counters at 0 on every
+    rank, so the count cannot wrap as long as fewer than 2**31 pushes happen between two
+    re-setups.
     """
 
     _ROW_SLACK = 64
+    # Re-setups take the full path (counters reset to 0) once the uint32 push count
+    # reaches this value; 2**31 leaves 2**31 pushes of margin before a wrap.
+    counter_reset_threshold = 1 << 31
 
     def __init__(
         self,
@@ -414,6 +423,7 @@ class GPUDirectExchanger(Exchanger):
         self._connection: tuple[int, int, int, int] | None = None
         self.n_full_setups = 0
         self.n_reused_setups = 0
+        self.n_counter_resets = 0
 
     def reset_buffers(self) -> None:
         """Tear down C++ transport buffers and reset setup state."""
@@ -499,13 +509,17 @@ class GPUDirectExchanger(Exchanger):
         send_offsets = partition_info.send_offsets.to(torch.int64)
         recv_offsets = partition_info.recv_offsets.to(torch.int64)
         conn = self._connection
-        can_keep = (
-            self.reuse_enabled
-            and self.exchanger.is_setup()
+        connected = (
+            self.exchanger.is_setup()
             and conn is not None
             and conn[:3] == (rank, world_size, device_index)
             and conn[3] >= resolved_max_dim
         )
+        # Near the uint32 wrap of the push count: take the full path so the counters
+        # restart at 0 (every rank has done the same number of pushes, and any rank
+        # voting 0 sends all ranks down the full path anyway).
+        counter_reset = connected and self.exchanger.push_count >= self.counter_reset_threshold
+        can_keep = self.reuse_enabled and connected and not counter_reset
         head = torch.tensor(
             [num_local, 1 if can_keep else 0], dtype=torch.int64, device=resolved_device
         )
@@ -577,6 +591,7 @@ class GPUDirectExchanger(Exchanger):
             self.exchanger.complete_setup(all_meta_tensor.cpu().tolist())
             self._connection = (rank, world_size, device_index, resolved_max_dim)
             self.n_full_setups += 1
+            self.n_counter_resets += int(counter_reset)
 
         self.exchanger.clear_watchdog_flags()
         self._wired_flags = None

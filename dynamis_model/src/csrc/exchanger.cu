@@ -81,6 +81,12 @@ int64_t FeatureExchanger::grad_rows_cap() const
     return ipc ? ipc->grad_rows_cap() : 0;
 }
 
+int64_t FeatureExchanger::push_count() const
+{
+    auto *ipc = dynamic_cast<IPCExchanger *>(backend_.get());
+    return ipc ? ipc->push_count() : 0;
+}
+
 void FeatureExchanger::complete_setup(const std::vector<std::vector<uint8_t>> &all_rank_metadata)
 {
     TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");

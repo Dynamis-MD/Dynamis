@@ -69,6 +69,8 @@ PYBIND11_MODULE(dynamis_model_impl, m)
             .def_property_readonly("x_rows_cap", &dynamis_model::FeatureExchanger::x_rows_cap)
             .def_property_readonly("grad_rows_cap",
                                    &dynamis_model::FeatureExchanger::grad_rows_cap)
+            .def_property_readonly("push_count", &dynamis_model::FeatureExchanger::push_count,
+                                   "Pushes since the sync counters were (re)created (uint32)")
             .def("complete_setup", &dynamis_model::FeatureExchanger::complete_setup,
                  "Connect to peers using all-gathered metadata bytes from all ranks",
                  py::arg("all_rank_metadata"))

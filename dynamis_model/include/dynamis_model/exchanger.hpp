@@ -116,6 +116,8 @@ public:
                         const std::vector<int64_t> &all_recv_offsets_flat);
     int64_t x_rows_cap() const { return x_rows_cap_; }
     int64_t grad_rows_cap() const { return grad_rows_cap_; }
+    // Pushes since the sync counters were (re)created; uint32, reset only by a full setup.
+    int64_t push_count() const { return static_cast<int64_t>(call_counter_); }
 
     void connect(const std::vector<std::vector<uint8_t>> &all_rank_metadata) override;
 
@@ -290,6 +292,7 @@ public:
                         const std::vector<int64_t> &all_recv_offsets_flat);
     int64_t x_rows_cap() const;
     int64_t grad_rows_cap() const;
+    int64_t push_count() const;
 
     // --- Public exchange interface (works for any F <= max_feature_dim) ---
     torch::Tensor feature_push_forward(const torch::Tensor &local_features);

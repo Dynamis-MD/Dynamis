@@ -60,18 +60,29 @@ def make_info(topo, device):
 # overflow (forces reallocation), shrink again, grow within the new headroom.
 STEPS = [(1.0, 1.0), (1.1, 1.1), (0.6, 0.5), (0.6, 0.5), (2.5, 2.5), (1.0, 1.0), (2.6, 2.6)]
 EXPECT_FULL = [True, False, False, False, True, False, False]
+# Each step does 4 forward + 4 backward pushes = 8 generations. With the push-count reset
+# threshold forced to 12, every second re-setup crosses it and must take the full path
+# (counters re-created at 0): steps 2 and 6 in addition to the overflow at step 4 (which
+# is also past the threshold, so n_counter_resets counts steps 2, 4 and 6).
+PUSHES_PER_STEP = 8
+LOW_THRESHOLD = 12
+EXPECT_FULL_LOW = [True, False, True, False, True, False, True]
+EXPECT_RESETS_LOW = 3
 
 
-def _worker(rank, world_size, port, result_dict):
+def _worker(rank, world_size, port, result_dict, counter_threshold, expect_full):
     torch.cuda.set_device(rank)
     device = torch.device("cuda", rank)
     dist.init_process_group(
         "nccl", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=world_size
     )
     ex = GPUDirectExchanger(max_feature_dim=F_MAX)
+    if counter_threshold is not None:
+        ex.counter_reset_threshold = counter_threshold
     ref = PythonNCCLExchanger(max_feature_dim=F_MAX)
     ok = True
     msgs = []
+    last_full = 0
     for step, (sn, sh) in enumerate(STEPS):
         n_local = [int(sn * (200 + 37 * r)) for r in range(world_size)]
         halo = [int(sh * (40 + 11 * r)) for r in range(world_size)]
@@ -80,9 +91,16 @@ def _worker(rank, world_size, port, result_dict):
         full_before = ex.n_full_setups
         ex.setup_exchanger(F_MAX, info, device)
         did_full = ex.n_full_setups > full_before
-        if did_full != EXPECT_FULL[step]:
+        if did_full != expect_full[step]:
             ok = False
-            msgs.append(f"step {step}: full={did_full}, expected {EXPECT_FULL[step]}")
+            msgs.append(f"step {step}: full={did_full}, expected {expect_full[step]}")
+        # The generation count restarts at 0 on a full setup and continues on a reuse.
+        want = 0 if did_full else PUSHES_PER_STEP * (step - last_full)
+        if ex.exchanger.push_count != want:
+            ok = False
+            msgs.append(f"step {step}: push_count={ex.exchanger.push_count}, expected {want}")
+        if did_full:
+            last_full = step
         ref.setup_exchanger(F_MAX, info, device)
         n = n_local[rank]
         n_tot = n + topo[rank][3][-1]
@@ -108,21 +126,29 @@ def _worker(rank, world_size, port, result_dict):
         "msgs": msgs,
         "full": ex.n_full_setups,
         "reused": ex.n_reused_setups,
+        "resets": ex.n_counter_resets,
     }
     ex.teardown()
     dist.destroy_process_group()
 
 
-def _run(world_size, port):
+def _run(world_size, port, counter_threshold=None):
+    expect_full = EXPECT_FULL if counter_threshold is None else EXPECT_FULL_LOW
     mp.set_start_method("spawn", force=True)
     manager = mp.Manager()
     result_dict = manager.dict()
-    mp.spawn(_worker, args=(world_size, port, result_dict), nprocs=world_size, join=True)
+    mp.spawn(
+        _worker,
+        args=(world_size, port, result_dict, counter_threshold, expect_full),
+        nprocs=world_size,
+        join=True,
+    )
     for rank in range(world_size):
         r = result_dict[rank]
         assert r["ok"], f"rank {rank}: {r['msgs']}"
-        assert r["full"] == sum(EXPECT_FULL)
-        assert r["reused"] == len(STEPS) - sum(EXPECT_FULL)
+        assert r["full"] == sum(expect_full)
+        assert r["reused"] == len(STEPS) - sum(expect_full)
+        assert r["resets"] == (0 if counter_threshold is None else EXPECT_RESETS_LOW)
 
 
 def test_setup_reuse_bitwise_2gpu():
@@ -141,3 +167,9 @@ def test_setup_reuse_legacy_ipc_2gpu(monkeypatch):
     """Same sequence on the legacy cudaIpc path (DYNAMIS_DISABLE_FABRIC=1)."""
     monkeypatch.setenv("DYNAMIS_DISABLE_FABRIC", "1")
     _run(2, 29563)
+
+
+def test_setup_reuse_counter_reset_2gpu():
+    """Push-count wrap guard: with the reset threshold forced low, re-setups past it take
+    the full path (counters back to 0) and pushes stay bitwise correct across the reset."""
+    _run(2, 29564, counter_threshold=LOW_THRESHOLD)
