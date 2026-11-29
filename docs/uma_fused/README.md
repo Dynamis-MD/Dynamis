@@ -21,6 +21,9 @@ model = UMAModel("uma-s-1p2", dataset="omol", device="cuda", inference_settings=
 time. `dynamis_model.nnp.uma_fused.check_available()` (also called when a `FusedEdgeBlock` is built) raises a clear
 error naming whatever is missing; `missing_requirements()` returns the list without raising. On such systems use the
 stock fairchem path, `UMAModel(fused=False)` (the default), which is also the reference for debugging the physics.
+The Python requirements are the `uma-fused` extra of `dynamis_model` (`pip install -e "./dynamis_model[uma-fused]"`:
+fairchem-core + `nvidia-cutlass-dsl[cu13]==4.8.1`, the CuTe DSL version the kernels are validated with, same pin as
+`orb-fused`); Triton comes with PyTorch.
 
 ## 1. What is replaced
 

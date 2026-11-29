@@ -24,6 +24,10 @@ mace-cueq = [
 uma = [
     "fairchem-core"
 ]
+uma-fused = [
+    "fairchem-core",
+    "nvidia-cutlass-dsl[cu13]==4.8.1"
+]
 
 orb = [
     "orb-models==0.7.0"
