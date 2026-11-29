@@ -821,6 +821,11 @@ class UMAModel(DynamisModel):
             overrides["backbone"] = {"model": "distributed_escnmd_backbone"}
         else:
             overrides["backbone"]["model"] = "distributed_escnmd_backbone"
+        # fairchem 2.22's Triton edge kernels use int32 row offsets -> illegal address at E > 932k edges (one GPU,
+        # >= ~26k CH4/O2 atoms): load an int64 copy of the kernels (no cost; upstream bug)
+        from dynamis_model.nnp.fairchem_int64 import patch_fairchem_triton_int64
+
+        patch_fairchem_triton_int64()
         self.predictor = pretrained_mlip.get_predict_unit(
             model_name, inference_settings, overrides, self.device
         )

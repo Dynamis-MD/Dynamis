@@ -87,3 +87,11 @@ Not covered by `deterministic=True`:
 The remaining aten `index_put_(accumulate=True)` in the backward (wigner_inv column select) writes each element once
 (unique indices) and is exact.
 
+## int64 row offsets in fairchem's Triton edge kernels
+
+fairchem's UMA Triton kernels index with the int32 `tl.program_id(0)`. Above ~932k edges on one GPU
+(>= ~26k CH4/O2 atoms) the flat offsets overflow and the kernels fault (illegal address).
+`dynamis_model.nnp.fairchem_int64.patch_fairchem_triton_int64()` (called by every `UMAModel`) loads a copy
+of the kernel module with the program id cast to int64 and rebinds the kernel names in the modules that
+launch them. Idempotent; no measurable cost. The copy is written to `<tmp>/dynamis-<uid>/fairchem_kernels_i64/`.
+
