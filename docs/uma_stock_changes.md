@@ -95,3 +95,20 @@ fairchem's UMA Triton kernels index with the int32 `tl.program_id(0)`. Above ~93
 of the kernel module with the program id cast to int64 and rebinds the kernel names in the modules that
 launch them. Idempotent; no measurable cost. The copy is written to `<tmp>/dynamis-<uid>/fairchem_kernels_i64/`.
 
+## Per-call host overhead
+
+| Change | Effect |
+|---|---|
+| `_needs_exchange()` | no feature pushes on a single rank (the exchangers are identities there). |
+| skip the all-True local-target mask | when ghost-target edges were already dropped (or every atom is owned) the boolean indexing (a host sync) and the per-layer Wigner / edge-feature filtering are skipped; same result. |
+| `num_systems = 1` | no `batch.max().item()` host sync per call. |
+| `_block_local_atomwise` (W > 1) | the node-side half of each eSCNMD block (edge-message residual, norm_2, FFN, residual) runs on the owned rows only: ghost rows are overwritten by the next halo exchange. Ghost rows of the result keep the block input. `test_uma_block_local_atomwise.py` checks values and gradients against `eSCNMD_Block.forward` on the owned rows. |
+
+## Tests
+
+`test_uma_deterministic.py` (CH4 2k eager, CUDA: default model leaves fairchem's backend / gates untouched and two
+calls agree within 5e-3 rel; `deterministic=True` patches them, two calls bitwise equal, forces within 5e-3 rel of
+the default), `test_det_ops.py` (pos_diff and index_add_det vs the plain expressions, eager and compiled, run-to-run bitwise; gate
+patch in both layouts; deterministic backend vs fairchem's umas_fast_gpu backend on random inputs, CUDA),
+`test_uma_block_local_atomwise.py`
+(CPU), `test_uma_large_system.py` (int64 patch; opt-in 32k single-GPU run with `DYNAMIS_TEST_LARGE=1`, `deterministic=True`, bitwise 2 calls).

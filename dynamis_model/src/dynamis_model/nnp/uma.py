@@ -52,7 +52,31 @@ from fairchem.core.models.uma.escn_md_block import eSCNMD_Block as _eSCNMD_Block
 # node_offset = data["gp_node_offset"]); >= 2.2x replaced it with scatter_target (local target index per edge).
 _FC_SCATTER_TARGET = "scatter_target" in _inspect.signature(_eSCNMD_Block.forward).parameters
 
+
+def _needs_exchange() -> bool:
+    """False on a single rank: the exchangers are identities there, and skipping FeaturePushToExchange also keeps its
+    device Timer events (Where.Device) out of CUDA-graph captures of the model."""
+    return not (dist.is_initialized() and dist.get_world_size() == 1)
+
 _EV_PER_A_TO_AMU_A_PER_FS2 = EV_PER_A_TO_AMU_A_PER_FS2
+
+
+def _block_local_atomwise(blk, x, n_local, x_edge, edge_index, wigner, wigner_inv_envelope, total_atoms,
+                          sys_node_embedding=None, **offset_kw):
+    """eSCNMD_Block.forward with the node-side half (edge-message residual, norm_2, FFN, residual) restricted to the
+    n_local owned rows. Ghost rows of a block output are never read: the next halo exchange
+    pushes x[:n_local] and overwrites every ghost row (also after the last layer). norm_1 and the edge-wise op still
+    see all rows (ghosts are edge sources). Ghost rows of the result keep the block input (gradient 0 through them,
+    as the exchange's backward gives them none)."""
+    x_res = x
+    h = blk.norm_1(x)
+    if sys_node_embedding is not None:
+        h[:, 0, :] = h[:, 0, :] + sys_node_embedding
+    m = blk.edge_wise(h, x_edge, edge_index, wigner, wigner_inv_envelope,
+                      total_atoms_across_gp_ranks=total_atoms, **offset_kw)
+    xl = m[:n_local] + x_res[:n_local]
+    xl = xl + blk.atom_wise(blk.norm_2(xl))
+    return torch.cat([xl, x_res[n_local:]], 0)
 
 
 def balance_channels_batched(
@@ -356,6 +380,7 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
         original_edge_index = graph_dict["edge_index"]
 
         # Filter if num_local is valid
+        filtered_to_local = False
         if (
             num_local is not None
             and isinstance(num_local, int)
@@ -376,6 +401,7 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
 
             if "cell_offsets" in graph_dict:
                 graph_dict["cell_offsets"] = graph_dict["cell_offsets"][mask]
+            filtered_to_local = True
 
         if graph_dict["edge_index"].numel() == 0:
             raise ValueError(f"No edges found. Check cutoff {self.cutoff}.")
@@ -468,7 +494,7 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
                     wigner_inv_envelope,
                     data_dict["gp_node_offset"],
                 )
-            if self._feature_exchanger is not None:
+            if self._feature_exchanger is not None and _needs_exchange():
                 x_message = self._feature_exchanger.push(
                     x_message[: self.num_local], self._distributed_state
                 )
@@ -484,9 +510,19 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
             self.num_local if self.num_local > 0 else data_dict["pos"].shape[0]
         )
 
-        local_dest_mask = graph_dict["edge_index"][1] < effective_num_local
-
-        local_edge_index = graph_dict["edge_index"][:, local_dest_mask]
+        # Every target is already local when the edges were filtered above or num_local covers all atoms: the
+        # mask would be all True -> skip the boolean indexing (nonzero = a host sync per call, and not CUDA-graph
+        # capturable). Exactly the same result.
+        all_targets_local = filtered_to_local or (
+            isinstance(self.num_local, int)
+            and self.num_local >= data_dict["pos"].shape[0]
+        )
+        if all_targets_local:
+            local_dest_mask = None
+            local_edge_index = graph_dict["edge_index"]
+        else:
+            local_dest_mask = graph_dict["edge_index"][1] < effective_num_local
+            local_edge_index = graph_dict["edge_index"][:, local_dest_mask]
 
         # === OVERLAP OPTIMIZATION (Area 3) ===
         # Check config flag first to avoid any overhead when disabled
@@ -507,6 +543,12 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
             if not _could_use_overlap:
                 use_overlap = False
             else:
+                if local_dest_mask is None:
+                    local_dest_mask = torch.ones(
+                        graph_dict["edge_index"].shape[1],
+                        dtype=torch.bool,
+                        device=graph_dict["edge_index"].device,
+                    )
                 # Filter x_edge for overlap path
                 local_x_edge_per_layer = [
                     x_edge_per_layer[i][local_dest_mask] for i in range(self.num_layers)
@@ -568,7 +610,11 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
         # Update spherical node embeddings (Message Passing Layers)
         for i in range(self.num_layers):
             # === Wigner filtering: first iteration only (results reused) ===
-            if i == 0:
+            if i == 0 and local_dest_mask is None:
+                local_wigner = wigner
+                local_wigner_inv_envelope = wigner_inv_envelope
+                local_x_edge_per_layer = x_edge_per_layer
+            elif i == 0:
                 with record_function("wigner_filter"):
                     local_wigner = wigner
                     if isinstance(wigner, dict):
@@ -619,18 +665,38 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
                     offset_kw = dict(scatter_target=local_edge_index[1])
                 else:
                     offset_kw = dict(node_offset=data_dict["gp_node_offset"])
-                x_message = self.blocks[i](
-                    x_message,
-                    local_x_edge_per_layer[i],
-                    local_edge_index,
-                    local_wigner,
-                    local_wigner_inv_envelope,
-                    total_atoms_across_gp_ranks=data_dict["atomic_numbers_full"].shape[
-                        0
-                    ],
-                    sys_node_embedding=sys_node_embedding,
-                    **offset_kw,
+                local_rows = (
+                    self._feature_exchanger is not None
+                    and _needs_exchange()
+                    and isinstance(self.num_local, int)
+                    and 0 < self.num_local < x_message.shape[0]
                 )
+                if local_rows:   # node-side work on owned rows only (ghost rows are overwritten by the exchange)
+                    x_message = _block_local_atomwise(
+                        self.blocks[i],
+                        x_message,
+                        self.num_local,
+                        local_x_edge_per_layer[i],
+                        local_edge_index,
+                        local_wigner,
+                        local_wigner_inv_envelope,
+                        data_dict["atomic_numbers_full"].shape[0],
+                        sys_node_embedding=sys_node_embedding,
+                        **offset_kw,
+                    )
+                else:
+                    x_message = self.blocks[i](
+                        x_message,
+                        local_x_edge_per_layer[i],
+                        local_edge_index,
+                        local_wigner,
+                        local_wigner_inv_envelope,
+                        total_atoms_across_gp_ranks=data_dict["atomic_numbers_full"].shape[
+                            0
+                        ],
+                        sys_node_embedding=sys_node_embedding,
+                        **offset_kw,
+                    )
                 x_message = self.balance_channels(
                     x_message,
                     charge=data_dict["charge"],
@@ -644,7 +710,7 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
             # === Feature exchange ===
             if self.profiler:
                 self.profiler.start(f"feature_exchange_{i}")
-            if self._feature_exchanger is not None:
+            if self._feature_exchanger is not None and _needs_exchange():
                 x_message = self._feature_exchanger.push(
                     x_message[:_local_count_for_exchange], self._distributed_state
                 )
@@ -1063,7 +1129,7 @@ class UMAModel(DynamisModel):
 
         batch = torch.zeros(num_local, dtype=torch.long, device=device)
         datasets = self.dataset
-        num_systems = int(batch.max().item()) + 1
+        num_systems = 1   # one system (no host sync for batch.max() per call)
         if charge is None:
             charge = torch.zeros(num_systems, dtype=torch.long, device=device)
         if spin is None:
