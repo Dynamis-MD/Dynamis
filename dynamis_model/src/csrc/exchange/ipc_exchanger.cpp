@@ -4,6 +4,7 @@
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <stdexcept>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
@@ -35,12 +36,38 @@ static constexpr size_t kSyncBytes = IPCExchanger::kSyncWords * sizeof(uint32_t)
 
 namespace {
 
+enum MetadataFlags : uint32_t {
+    kReallocX = 1u << 0,
+    kReallocGrad = 1u << 1,
+    kReallocSync = 1u << 2,
+};
+
 struct IPCRankMetadataHeader {
     int64_t num_local;
     int64_t max_feature_dim;
     int64_t num_slots;
+    int64_t x_cap_rows;
+    int64_t grad_cap_rows;
     uint64_t handle_size;
+    uint32_t flags;
+    uint32_t reserved;
 };
+
+constexpr double kDefaultBufferGrowthFactor = 1.25;
+
+double resolve_default_buffer_growth_factor()
+{
+    const char *env = std::getenv("DYNAMIS_EXCHANGER_BUFFER_GROWTH_FACTOR");
+    if (env == nullptr || env[0] == '\0') {
+        return kDefaultBufferGrowthFactor;
+    }
+    char *endptr = nullptr;
+    double val = std::strtod(env, &endptr);
+    TORCH_CHECK(endptr != env && *endptr == '\0' && std::isfinite(val) && val >= 1.0,
+                "Invalid DYNAMIS_EXCHANGER_BUFFER_GROWTH_FACTOR='", env,
+                "': must be a finite number >= 1.0");
+    return val;
+}
 
 } // namespace
 
@@ -277,10 +304,22 @@ torch::Tensor IPCExchanger::allocate_ipc_buffer(int64_t rows, int64_t cols, int6
     return tensor;
 }
 
+IPCExchanger::IPCExchanger()
+    : buffer_growth_factor_(resolve_default_buffer_growth_factor())
+{
+}
+
 IPCExchanger::~IPCExchanger()
 {
     if (is_setup_ || sync_setup_)
         teardown();
+}
+
+void IPCExchanger::set_buffer_growth_factor(double factor)
+{
+    TORCH_CHECK(std::isfinite(factor) && factor >= 1.0,
+                "buffer_growth_factor must be a finite number >= 1.0, got ", factor);
+    buffer_growth_factor_ = factor;
 }
 
 std::vector<uint8_t> IPCExchanger::export_ipc_handle(torch::Tensor buffer)
@@ -319,12 +358,17 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     int64_t world_size,
     int64_t device_index)
 {
-    if (is_setup_ || sync_setup_)
-        teardown();
-
     TORCH_CHECK(max_feature_dim > 0, "max_feature_dim must be positive, got ", max_feature_dim);
     TORCH_CHECK(world_size >= 1 && rank >= 0 && rank < world_size,
                 "Invalid rank (", rank, ") or world_size (", world_size, ")");
+
+    const bool can_reuse = is_setup_ && sync_setup_ && rank_ == rank && world_size_ == world_size &&
+            device_id_ == static_cast<int>(device_index) && num_slots_ == 2 &&
+            x_buffer.defined() && grad_recv_buffer.defined();
+
+    if (!can_reuse && (is_setup_ || sync_setup_)) {
+        teardown();
+    }
 
     int prev_device = 0;
     auto err = cudaGetDevice(&prev_device);
@@ -343,15 +387,21 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     int64_t total_send = cpu_send_offsets.data_ptr<int64_t>()[world_size];
     int64_t total_recv = cpu_recv_offsets.data_ptr<int64_t>()[world_size];
 
+    const int64_t effective_max_dim =
+            can_reuse ? std::max(max_feature_dim, max_feature_dim_) : max_feature_dim;
+    const bool dim_grew = can_reuse && (effective_max_dim > max_feature_dim_);
+
     rank_ = rank;
     world_size_ = world_size;
-    max_feature_dim_ = max_feature_dim;
+    max_feature_dim_ = effective_max_dim;
     num_local_ = num_local;
     total_send_ = total_send;
     total_recv_ = total_recv;
     num_slots_ = 2; // Double-buffered across consecutive pushes
     device_id_ = static_cast<int>(device_index);
-    use_fabric_ = supports_fabric_handles(device_id_);
+    if (!can_reuse) {
+        use_fabric_ = supports_fabric_handles(device_id_);
+    }
 
     auto dev = torch::Device(torch::kCUDA, device_index);
     send_offsets_ = partition_info.send_offsets.to(dev, torch::kInt64).contiguous();
@@ -360,19 +410,92 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     cpu_send_offsets_ = cpu_send_offsets;
     cpu_recv_offsets_ = cpu_recv_offsets;
 
-    int64_t x_rows_per_slot = std::max<int64_t>(1, num_local_ + total_recv_);
-    int64_t grad_rows_per_slot = std::max<int64_t>(1, total_send_);
+    const int64_t x_rows_needed = std::max<int64_t>(1, num_local_ + total_recv_);
+    const int64_t grad_rows_needed = std::max<int64_t>(1, total_send_);
 
-    x_buffer = allocate_ipc_buffer(num_slots_ * x_rows_per_slot, max_feature_dim_, device_index);
-    grad_recv_buffer =
-            allocate_ipc_buffer(num_slots_ * grad_rows_per_slot, max_feature_dim_, device_index);
+    const bool realloc_x = !can_reuse || dim_grew || (x_rows_needed > x_cap_rows_);
+    const bool realloc_grad = !can_reuse || dim_grew || (grad_rows_needed > grad_cap_rows_);
+    const bool realloc_sync = !can_reuse;
 
-    auto x_handle = export_ipc_handle(x_buffer);
-    auto grad_handle = export_ipc_handle(grad_recv_buffer);
-    auto sync_handle = create_and_export_sync_handle();
+    size_t fabric_granularity = 0;
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+    if (use_fabric_ && (realloc_x || realloc_grad) && buffer_growth_factor_ > 1.0) {
+        CUmemAllocationProp prop = {};
+        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+        prop.location.id = device_id_;
+        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
+        CUresult res = cuMemGetAllocationGranularity(&fabric_granularity, &prop,
+                                                     CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+        check_cu_call(res, "cuMemGetAllocationGranularity failed");
+    }
+#endif
 
-    TORCH_CHECK(x_handle.size() == grad_handle.size() && x_handle.size() == sync_handle.size(),
-                "Mismatched IPC/Fabric handle sizes");
+    auto compute_cap_rows = [&](int64_t needed, int64_t current_cap) -> int64_t {
+        int64_t grown = static_cast<int64_t>(
+                std::ceil(static_cast<double>(needed) * buffer_growth_factor_));
+        int64_t target = std::max<int64_t>({ needed, grown, dim_grew ? needed : current_cap });
+        if (fabric_granularity > 0) {
+            // Fill the already-allocated VMM granularity chunk for free.
+            size_t row_bytes = static_cast<size_t>(num_slots_) *
+                    static_cast<size_t>(max_feature_dim_) * sizeof(float);
+            size_t req_bytes = static_cast<size_t>(target) * row_bytes;
+            size_t padded =
+                    ((req_bytes + fabric_granularity - 1) / fabric_granularity) * fabric_granularity;
+            int64_t fit_rows = static_cast<int64_t>(padded / row_bytes);
+            target = std::max(target, fit_rows);
+        }
+        return std::max<int64_t>(1, target);
+    };
+
+#if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
+    const size_t handle_size =
+            use_fabric_ ? sizeof(CUmemFabricHandle) : sizeof(cudaIpcMemHandle_t);
+#else
+    const size_t handle_size = sizeof(cudaIpcMemHandle_t);
+#endif
+
+    std::vector<uint8_t> x_handle(handle_size, 0);
+    std::vector<uint8_t> grad_handle(handle_size, 0);
+    std::vector<uint8_t> sync_handle(handle_size, 0);
+    uint32_t flags = 0;
+
+    if (realloc_x) {
+        int64_t new_x_cap = compute_cap_rows(x_rows_needed, x_cap_rows_);
+        torch::Tensor new_x =
+                allocate_ipc_buffer(num_slots_ * new_x_cap, max_feature_dim_, device_index);
+        if (x_buffer.defined()) {
+            pending_release_buffers_.push_back(std::move(x_buffer));
+        }
+        x_buffer = std::move(new_x);
+        x_handle = export_ipc_handle(x_buffer);
+        TORCH_CHECK(x_handle.size() == handle_size, "Mismatched x handle size");
+        x_cap_rows_ = new_x_cap;
+        ++x_alloc_count_;
+        flags |= kReallocX;
+    }
+
+    if (realloc_grad) {
+        int64_t new_grad_cap = compute_cap_rows(grad_rows_needed, grad_cap_rows_);
+        torch::Tensor new_grad =
+                allocate_ipc_buffer(num_slots_ * new_grad_cap, max_feature_dim_, device_index);
+        if (grad_recv_buffer.defined()) {
+            pending_release_buffers_.push_back(std::move(grad_recv_buffer));
+        }
+        grad_recv_buffer = std::move(new_grad);
+        grad_handle = export_ipc_handle(grad_recv_buffer);
+        TORCH_CHECK(grad_handle.size() == handle_size, "Mismatched grad handle size");
+        grad_cap_rows_ = new_grad_cap;
+        ++grad_alloc_count_;
+        flags |= kReallocGrad;
+    }
+
+    if (realloc_sync) {
+        sync_handle = create_and_export_sync_handle();
+        TORCH_CHECK(sync_handle.size() == handle_size, "Mismatched sync handle size");
+        ++sync_alloc_count_;
+        flags |= kReallocSync;
+    }
 
     err = cudaSetDevice(prev_device);
     TORCH_CHECK(err == cudaSuccess, "cudaSetDevice (restore) failed: ", cudaGetErrorString(err));
@@ -381,22 +504,26 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     hdr.num_local = num_local_;
     hdr.max_feature_dim = max_feature_dim_;
     hdr.num_slots = num_slots_;
-    hdr.handle_size = static_cast<uint64_t>(x_handle.size());
+    hdr.x_cap_rows = x_cap_rows_;
+    hdr.grad_cap_rows = grad_cap_rows_;
+    hdr.handle_size = static_cast<uint64_t>(handle_size);
+    hdr.flags = flags;
+    hdr.reserved = 0;
 
     const size_t ro_bytes = static_cast<size_t>(world_size_ + 1) * sizeof(int64_t);
     const size_t total_meta_bytes =
-            sizeof(IPCRankMetadataHeader) + 3 * x_handle.size() + ro_bytes;
+            sizeof(IPCRankMetadataHeader) + 3 * handle_size + ro_bytes;
 
     std::vector<uint8_t> meta(total_meta_bytes);
     uint8_t *p = meta.data();
     std::memcpy(p, &hdr, sizeof(hdr));
     p += sizeof(hdr);
-    std::memcpy(p, x_handle.data(), x_handle.size());
-    p += x_handle.size();
-    std::memcpy(p, grad_handle.data(), grad_handle.size());
-    p += grad_handle.size();
-    std::memcpy(p, sync_handle.data(), sync_handle.size());
-    p += sync_handle.size();
+    std::memcpy(p, x_handle.data(), handle_size);
+    p += handle_size;
+    std::memcpy(p, grad_handle.data(), handle_size);
+    p += handle_size;
+    std::memcpy(p, sync_handle.data(), handle_size);
+    p += handle_size;
     std::memcpy(p, cpu_recv_offsets_.data_ptr<int64_t>(), ro_bytes);
 
     return meta;
@@ -415,12 +542,18 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
     std::vector<int64_t> all_num_local(world_size_);
     std::vector<int64_t> all_max_f(world_size_);
     std::vector<int64_t> all_slots(world_size_);
+    std::vector<int64_t> all_x_cap_rows(world_size_);
+    std::vector<int64_t> all_grad_cap_rows(world_size_);
+    std::vector<uint32_t> all_flags(world_size_, 0);
     std::vector<std::vector<uint8_t>> all_x_handles(world_size_);
     std::vector<std::vector<uint8_t>> all_grad_handles(world_size_);
     std::vector<std::vector<uint8_t>> all_sync_handles(world_size_);
     std::vector<int64_t> all_recv_offsets_flat(world_size_ * (world_size_ + 1));
 
     const size_t ro_bytes = static_cast<size_t>(world_size_ + 1) * sizeof(int64_t);
+    bool any_realloc_sync = false;
+    bool all_realloc_sync = true;
+    bool any_peer_handle_realloc = false;
 
     for (int64_t r = 0; r < world_size_; ++r) {
         const auto &blob = all_rank_metadata[r];
@@ -438,6 +571,16 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         all_num_local[r] = hdr.num_local;
         all_max_f[r] = hdr.max_feature_dim;
         all_slots[r] = hdr.num_slots;
+        all_x_cap_rows[r] = hdr.x_cap_rows;
+        all_grad_cap_rows[r] = hdr.grad_cap_rows;
+        all_flags[r] = hdr.flags;
+
+        const bool r_sync = (hdr.flags & kReallocSync) != 0;
+        any_realloc_sync = any_realloc_sync || r_sync;
+        all_realloc_sync = all_realloc_sync && r_sync;
+        if (r != rank_ && ((hdr.flags & (kReallocX | kReallocGrad)) != 0)) {
+            any_peer_handle_realloc = true;
+        }
 
         const uint8_t *p = blob.data() + sizeof(hdr);
         all_x_handles[r].assign(p, p + hdr.handle_size);
@@ -449,152 +592,160 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         std::memcpy(&all_recv_offsets_flat[r * (world_size_ + 1)], p, ro_bytes);
     }
 
+    TORCH_CHECK(any_realloc_sync == all_realloc_sync,
+                "Inconsistent sync reallocation flags across ranks in IPCExchanger::connect");
+
     const int64_t *so = cpu_send_offsets_.data_ptr<int64_t>();
     const int64_t *ro = cpu_recv_offsets_.data_ptr<int64_t>();
     const int64_t *aro = all_recv_offsets_flat.data();
 
-    opened_x_ptrs_.assign(world_size_, nullptr);
-    opened_grad_ptrs_.assign(world_size_, nullptr);
+    if (static_cast<int64_t>(opened_x_ptrs_.size()) != world_size_) {
+        opened_x_ptrs_.assign(world_size_, nullptr);
+    }
+    if (static_cast<int64_t>(opened_grad_ptrs_.size()) != world_size_) {
+        opened_grad_ptrs_.assign(world_size_, nullptr);
+    }
 
+    if (any_peer_handle_realloc) {
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
-    if (use_fabric_) {
-        remote_x_mappings_.assign(world_size_, VmmMapping{});
-        remote_grad_mappings_.assign(world_size_, VmmMapping{});
-
-        CUmemAllocationProp prop = {};
-        prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
-        prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-        prop.location.id = device_id_;
-        prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
-
-        size_t granularity = 0;
-        CUresult res = cuMemGetAllocationGranularity(&granularity, &prop,
-                                                     CU_MEM_ALLOC_GRANULARITY_MINIMUM);
-        check_cu_call(res, "cuMemGetAllocationGranularity failed");
-
-        for (int64_t r = 0; r < world_size_; ++r) {
-            if (r == rank_)
-                continue;
-
-            int64_t n_local_r = all_num_local[r];
-            int64_t total_recv_r = aro[r * (world_size_ + 1) + world_size_];
-            int64_t slots_r = all_slots[r];
-            int64_t max_f_r = all_max_f[r];
-
-            // 1. Import x_buffer from rank r
-            {
-                size_t num_bytes_x = static_cast<size_t>(slots_r) *
-                        static_cast<size_t>(std::max<int64_t>(1, n_local_r + total_recv_r)) *
-                        max_f_r * sizeof(float);
-                size_t padded_size_x =
-                        ((num_bytes_x + granularity - 1) / granularity) * granularity;
-
-                CUmemFabricHandle f_handle;
-                TORCH_CHECK(all_x_handles[r].size() == sizeof(f_handle),
-                            "Invalid fabric handle size from rank ", r);
-                std::memcpy(&f_handle, all_x_handles[r].data(), sizeof(f_handle));
-
-                CUmemGenericAllocationHandle imported_handle;
-                res = cuMemImportFromShareableHandle(&imported_handle, (void *)&f_handle,
-                                                     CU_MEM_HANDLE_TYPE_FABRIC);
-                check_cu_call(res, "cuMemImportFromShareableHandle (x) failed");
-
-                CUdeviceptr remote_vaddr = 0;
-                res = cuMemAddressReserve(&remote_vaddr, padded_size_x, 0, 0, 0);
-                check_cu_call(res, "cuMemAddressReserve (x) failed");
-
-                res = cuMemMap(remote_vaddr, padded_size_x, 0, imported_handle, 0);
-                check_cu_call(res, "cuMemMap (x) failed");
-
-                CUmemAccessDesc access_desc = {};
-                access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
-                access_desc.location.id = device_id_;
-                access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                res = cuMemSetAccess(remote_vaddr, padded_size_x, &access_desc, 1);
-                check_cu_call(res, "cuMemSetAccess (x) failed");
-
-                opened_x_ptrs_[r] = reinterpret_cast<void *>(remote_vaddr);
-                remote_x_mappings_[r] = { remote_vaddr, padded_size_x, imported_handle };
+        if (use_fabric_) {
+            if (static_cast<int64_t>(remote_x_mappings_.size()) != world_size_) {
+                remote_x_mappings_.assign(world_size_, VmmMapping{});
+            }
+            if (static_cast<int64_t>(remote_grad_mappings_.size()) != world_size_) {
+                remote_grad_mappings_.assign(world_size_, VmmMapping{});
             }
 
-            // 2. Import grad_recv_buffer from rank r
-            {
-                int64_t total_send_r = 0;
-                for (int64_t j = 0; j < world_size_; ++j) {
-                    int64_t count_r_to_j =
-                            aro[j * (world_size_ + 1) + r + 1] - aro[j * (world_size_ + 1) + r];
-                    total_send_r += count_r_to_j;
+            CUmemAllocationProp prop = {};
+            prop.type = CU_MEM_ALLOCATION_TYPE_PINNED;
+            prop.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
+            prop.location.id = device_id_;
+            prop.requestedHandleTypes = CU_MEM_HANDLE_TYPE_FABRIC;
+
+            size_t granularity = 0;
+            CUresult res = cuMemGetAllocationGranularity(&granularity, &prop,
+                                                         CU_MEM_ALLOC_GRANULARITY_MINIMUM);
+            check_cu_call(res, "cuMemGetAllocationGranularity failed");
+
+            auto unmap_vmm = [](VmmMapping &mapping) {
+                if (mapping.vaddr) {
+                    cuMemUnmap(mapping.vaddr, mapping.padded_size);
+                    cuMemRelease(mapping.handle);
+                    cuMemAddressFree(mapping.vaddr, mapping.padded_size);
+                    mapping = VmmMapping{};
                 }
-                size_t num_bytes_grad = static_cast<size_t>(slots_r) *
-                        static_cast<size_t>(std::max<int64_t>(1, total_send_r)) *
-                        max_f_r * sizeof(float);
-                size_t padded_size_grad =
-                        ((num_bytes_grad + granularity - 1) / granularity) * granularity;
+            };
+
+            auto import_vmm = [&](const std::vector<uint8_t> &handle_bytes, size_t num_bytes,
+                                  const char *tag, VmmMapping &out_mapping, void *&out_ptr) {
+                size_t padded_size = ((num_bytes + granularity - 1) / granularity) * granularity;
 
                 CUmemFabricHandle f_handle;
-                TORCH_CHECK(all_grad_handles[r].size() == sizeof(f_handle),
-                            "Invalid fabric grad handle size from rank ", r);
-                std::memcpy(&f_handle, all_grad_handles[r].data(), sizeof(f_handle));
+                TORCH_CHECK(handle_bytes.size() == sizeof(f_handle),
+                            "Invalid fabric ", tag, " handle size");
+                std::memcpy(&f_handle, handle_bytes.data(), sizeof(f_handle));
 
                 CUmemGenericAllocationHandle imported_handle;
-                res = cuMemImportFromShareableHandle(&imported_handle, (void *)&f_handle,
-                                                     CU_MEM_HANDLE_TYPE_FABRIC);
-                check_cu_call(res, "cuMemImportFromShareableHandle (grad) failed");
+                CUresult r_cu = cuMemImportFromShareableHandle(&imported_handle, (void *)&f_handle,
+                                                               CU_MEM_HANDLE_TYPE_FABRIC);
+                check_cu_call(r_cu, "cuMemImportFromShareableHandle failed");
 
                 CUdeviceptr remote_vaddr = 0;
-                res = cuMemAddressReserve(&remote_vaddr, padded_size_grad, 0, 0, 0);
-                check_cu_call(res, "cuMemAddressReserve (grad) failed");
+                r_cu = cuMemAddressReserve(&remote_vaddr, padded_size, 0, 0, 0);
+                check_cu_call(r_cu, "cuMemAddressReserve failed");
 
-                res = cuMemMap(remote_vaddr, padded_size_grad, 0, imported_handle, 0);
-                check_cu_call(res, "cuMemMap (grad) failed");
+                r_cu = cuMemMap(remote_vaddr, padded_size, 0, imported_handle, 0);
+                check_cu_call(r_cu, "cuMemMap failed");
 
                 CUmemAccessDesc access_desc = {};
                 access_desc.location.type = CU_MEM_LOCATION_TYPE_DEVICE;
                 access_desc.location.id = device_id_;
                 access_desc.flags = CU_MEM_ACCESS_FLAGS_PROT_READWRITE;
-                res = cuMemSetAccess(remote_vaddr, padded_size_grad, &access_desc, 1);
-                check_cu_call(res, "cuMemSetAccess (grad) failed");
+                r_cu = cuMemSetAccess(remote_vaddr, padded_size, &access_desc, 1);
+                check_cu_call(r_cu, "cuMemSetAccess failed");
 
-                opened_grad_ptrs_[r] = reinterpret_cast<void *>(remote_vaddr);
-                remote_grad_mappings_[r] = { remote_vaddr, padded_size_grad, imported_handle };
+                out_ptr = reinterpret_cast<void *>(remote_vaddr);
+                out_mapping = { remote_vaddr, padded_size, imported_handle };
+            };
+
+            for (int64_t r = 0; r < world_size_; ++r) {
+                if (r == rank_)
+                    continue;
+
+                const int64_t slots_r = all_slots[r];
+                const int64_t max_f_r = all_max_f[r];
+
+                // 1. Selectively re-import x_buffer from rank r
+                if (all_flags[r] & kReallocX) {
+                    unmap_vmm(remote_x_mappings_[r]);
+                    opened_x_ptrs_[r] = nullptr;
+
+                    size_t num_bytes_x = static_cast<size_t>(slots_r) *
+                            static_cast<size_t>(std::max<int64_t>(1, all_x_cap_rows[r])) *
+                            static_cast<size_t>(max_f_r) * sizeof(float);
+                    import_vmm(all_x_handles[r], num_bytes_x, "x", remote_x_mappings_[r],
+                               opened_x_ptrs_[r]);
+                }
+
+                // 2. Selectively re-import grad_recv_buffer from rank r
+                if (all_flags[r] & kReallocGrad) {
+                    unmap_vmm(remote_grad_mappings_[r]);
+                    opened_grad_ptrs_[r] = nullptr;
+
+                    size_t num_bytes_grad = static_cast<size_t>(slots_r) *
+                            static_cast<size_t>(std::max<int64_t>(1, all_grad_cap_rows[r])) *
+                            static_cast<size_t>(max_f_r) * sizeof(float);
+                    import_vmm(all_grad_handles[r], num_bytes_grad, "grad",
+                               remote_grad_mappings_[r], opened_grad_ptrs_[r]);
+                }
             }
-        }
-    } else
+        } else
 #endif
-    {
-        for (int64_t r = 0; r < world_size_; ++r) {
-            if (r == rank_)
-                continue;
+        {
+            for (int64_t r = 0; r < world_size_; ++r) {
+                if (r == rank_)
+                    continue;
 
-            {
-                cudaIpcMemHandle_t h;
-                TORCH_CHECK(all_x_handles[r].size() == sizeof(h),
-                            "Invalid IPC handle size from rank ", r);
-                std::memcpy(&h, all_x_handles[r].data(), sizeof(h));
+                if (all_flags[r] & kReallocX) {
+                    if (opened_x_ptrs_[r]) {
+                        cudaIpcCloseMemHandle(opened_x_ptrs_[r]);
+                        opened_x_ptrs_[r] = nullptr;
+                    }
 
-                void *ptr = nullptr;
-                auto err = cudaIpcOpenMemHandle(&ptr, h, cudaIpcMemLazyEnablePeerAccess);
-                TORCH_CHECK(err == cudaSuccess, "cudaIpcOpenMemHandle (x) for rank ", r,
-                            " failed: ", cudaGetErrorString(err));
-                opened_x_ptrs_[r] = ptr;
-            }
+                    cudaIpcMemHandle_t h;
+                    TORCH_CHECK(all_x_handles[r].size() == sizeof(h),
+                                "Invalid IPC handle size from rank ", r);
+                    std::memcpy(&h, all_x_handles[r].data(), sizeof(h));
 
-            {
-                cudaIpcMemHandle_t h;
-                TORCH_CHECK(all_grad_handles[r].size() == sizeof(h),
-                            "Invalid IPC grad handle size from rank ", r);
-                std::memcpy(&h, all_grad_handles[r].data(), sizeof(h));
+                    void *ptr = nullptr;
+                    auto err = cudaIpcOpenMemHandle(&ptr, h, cudaIpcMemLazyEnablePeerAccess);
+                    TORCH_CHECK(err == cudaSuccess, "cudaIpcOpenMemHandle (x) for rank ", r,
+                                " failed: ", cudaGetErrorString(err));
+                    opened_x_ptrs_[r] = ptr;
+                }
 
-                void *ptr = nullptr;
-                auto err = cudaIpcOpenMemHandle(&ptr, h, cudaIpcMemLazyEnablePeerAccess);
-                TORCH_CHECK(err == cudaSuccess, "cudaIpcOpenMemHandle (grad) for rank ", r,
-                            " failed: ", cudaGetErrorString(err));
-                opened_grad_ptrs_[r] = ptr;
+                if (all_flags[r] & kReallocGrad) {
+                    if (opened_grad_ptrs_[r]) {
+                        cudaIpcCloseMemHandle(opened_grad_ptrs_[r]);
+                        opened_grad_ptrs_[r] = nullptr;
+                    }
+
+                    cudaIpcMemHandle_t h;
+                    TORCH_CHECK(all_grad_handles[r].size() == sizeof(h),
+                                "Invalid IPC grad handle size from rank ", r);
+                    std::memcpy(&h, all_grad_handles[r].data(), sizeof(h));
+
+                    void *ptr = nullptr;
+                    auto err = cudaIpcOpenMemHandle(&ptr, h, cudaIpcMemLazyEnablePeerAccess);
+                    TORCH_CHECK(err == cudaSuccess, "cudaIpcOpenMemHandle (grad) for rank ", r,
+                                " failed: ", cudaGetErrorString(err));
+                    opened_grad_ptrs_[r] = ptr;
+                }
             }
         }
     }
 
-    // Build forward push targets (with 2-slot stride on remote rank)
+    // Build forward push targets (with 2-slot stride on remote rank's allocated capacity)
     std::vector<PushTarget> fwd_targets_host(world_size_);
     for (int64_t r = 0; r < world_size_; ++r) {
         if (r == rank_) {
@@ -604,8 +755,7 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
 
         int64_t recv_offset_on_r_from_us = aro[r * (world_size_ + 1) + rank_];
         int64_t n_local_r = all_num_local[r];
-        int64_t total_recv_r = aro[r * (world_size_ + 1) + world_size_];
-        int64_t x_rows_per_slot_r = std::max<int64_t>(1, n_local_r + total_recv_r);
+        int64_t x_rows_per_slot_r = std::max<int64_t>(1, all_x_cap_rows[r]);
         int64_t slot_stride_r = (all_slots[r] > 1) ? (x_rows_per_slot_r * all_max_f[r]) : 0;
 
         fwd_targets_host[r].remote_ptr = static_cast<float *>(opened_x_ptrs_[r]);
@@ -615,7 +765,7 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         fwd_targets_host[r].send_count = so[r + 1] - so[r];
     }
 
-    // Build backward push targets (with 2-slot stride on remote rank)
+    // Build backward push targets (with 2-slot stride on remote rank's allocated capacity)
     std::vector<PushTarget> bwd_targets_host(world_size_);
     for (int64_t r = 0; r < world_size_; ++r) {
         if (r == rank_) {
@@ -624,15 +774,12 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         }
 
         int64_t offset_in_peer_grad = 0;
-        int64_t total_send_r = 0;
-        for (int64_t j = 0; j < world_size_; ++j) {
+        for (int64_t j = 0; j < rank_; ++j) {
             int64_t count_r_to_j =
                     aro[j * (world_size_ + 1) + r + 1] - aro[j * (world_size_ + 1) + r];
-            if (j < rank_)
-                offset_in_peer_grad += count_r_to_j;
-            total_send_r += count_r_to_j;
+            offset_in_peer_grad += count_r_to_j;
         }
-        int64_t grad_rows_per_slot_r = std::max<int64_t>(1, total_send_r);
+        int64_t grad_rows_per_slot_r = std::max<int64_t>(1, all_grad_cap_rows[r]);
         int64_t slot_stride_r = (all_slots[r] > 1) ? (grad_rows_per_slot_r * all_max_f[r]) : 0;
 
         bwd_targets_host[r].remote_ptr = static_cast<float *>(opened_grad_ptrs_[r]);
@@ -644,34 +791,47 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
 
     auto device = torch::Device(torch::kCUDA, device_id_);
     auto byte_opts = torch::TensorOptions().dtype(torch::kUInt8).device(device);
+    const int64_t targets_bytes = static_cast<int64_t>(sizeof(PushTarget) * world_size_);
 
-    fwd_targets_ =
-            torch::empty({ static_cast<int64_t>(sizeof(PushTarget) * world_size_) }, byte_opts);
+    if (!fwd_targets_.defined() || fwd_targets_.numel() != targets_bytes ||
+        fwd_targets_.device() != device) {
+        fwd_targets_ = torch::empty({ targets_bytes }, byte_opts);
+    }
     {
         auto err_cpy = cudaMemcpy(fwd_targets_.data_ptr(), fwd_targets_host.data(),
-                                  sizeof(PushTarget) * world_size_, cudaMemcpyHostToDevice);
+                                  static_cast<size_t>(targets_bytes), cudaMemcpyHostToDevice);
         TORCH_CHECK(err_cpy == cudaSuccess,
                     "cudaMemcpy fwd_targets failed: ", cudaGetErrorString(err_cpy));
     }
 
-    bwd_targets_ =
-            torch::empty({ static_cast<int64_t>(sizeof(PushTarget) * world_size_) }, byte_opts);
+    if (!bwd_targets_.defined() || bwd_targets_.numel() != targets_bytes ||
+        bwd_targets_.device() != device) {
+        bwd_targets_ = torch::empty({ targets_bytes }, byte_opts);
+    }
     {
         auto err_cpy = cudaMemcpy(bwd_targets_.data_ptr(), bwd_targets_host.data(),
-                                  sizeof(PushTarget) * world_size_, cudaMemcpyHostToDevice);
+                                  static_cast<size_t>(targets_bytes), cudaMemcpyHostToDevice);
         TORCH_CHECK(err_cpy == cudaSuccess,
                     "cudaMemcpy bwd_targets failed: ", cudaGetErrorString(err_cpy));
     }
 
     if (total_send_ > 0) {
-        auto buf_opts = torch::TensorOptions().dtype(torch::kFloat).device(device);
-        staging_buffer_ = torch::empty({ total_send_, max_feature_dim_ }, buf_opts);
+        if (!staging_buffer_.defined() || staging_buffer_.device() != device ||
+            staging_buffer_.size(0) < total_send_ || staging_buffer_.size(1) < max_feature_dim_) {
+            auto buf_opts = torch::TensorOptions().dtype(torch::kFloat).device(device);
+            int64_t staging_rows = std::max(total_send_, grad_cap_rows_);
+            staging_buffer_ = torch::empty({ staging_rows, max_feature_dim_ }, buf_opts);
+        }
     }
 
     ce_fwd_targets_ = fwd_targets_host;
     is_setup_ = true;
 
-    setup_sync(all_sync_handles);
+    if (any_realloc_sync) {
+        setup_sync(all_sync_handles);
+    }
+
+    pending_release_buffers_.clear();
 
     cudaSetDevice(prev_device);
 }
@@ -1374,6 +1534,11 @@ void IPCExchanger::teardown()
     bwd_targets_.reset();
     cpu_send_offsets_.reset();
     cpu_recv_offsets_.reset();
+    pending_release_buffers_.clear();
+
+    x_cap_rows_ = 0;
+    grad_cap_rows_ = 0;
+    max_feature_dim_ = 0;
 
     is_setup_ = false;
     use_fabric_ = false;

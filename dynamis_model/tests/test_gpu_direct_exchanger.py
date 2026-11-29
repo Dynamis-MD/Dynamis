@@ -8,6 +8,7 @@ ghost region should contain the correct features from the peer; after
 feature_push_backward, gradients should accumulate correctly.
 """
 
+import os
 import pytest
 import torch
 import torch.multiprocessing as mp
@@ -307,6 +308,218 @@ def _worker_variable_message_sizes(rank, world_size, result_dict):
     result_dict[rank] = {"all_ok": all_ok}
 
 
+def _build_custom_partition_info(
+    rank, world_size, device, n_local_pair, send_indices_pair
+):
+    """Build a 2-rank PartitionMessagePassingInfo with arbitrary local counts and send lists."""
+    info = PartitionMessagePassingInfo()
+    info.partition_indices = torch.arange(
+        n_local_pair[rank], dtype=torch.int64, device=device
+    )
+
+    s0 = len(send_indices_pair[0])
+    s1 = len(send_indices_pair[1])
+    gsrm = torch.zeros(world_size, world_size, dtype=torch.int64, device=device)
+    gsrm[0, 1] = s0
+    gsrm[1, 0] = s1
+    info.global_send_recv_matrix = gsrm
+
+    if rank == 0:
+        info.send_offsets = torch.tensor([0, 0, s0], dtype=torch.int64, device=device)
+        info.send_local_indices = torch.tensor(
+            send_indices_pair[0], dtype=torch.int64, device=device
+        )
+        info.recv_offsets = torch.tensor([0, 0, s1], dtype=torch.int64, device=device)
+    else:
+        info.send_offsets = torch.tensor([0, s1, s1], dtype=torch.int64, device=device)
+        info.send_local_indices = torch.tensor(
+            send_indices_pair[1], dtype=torch.int64, device=device
+        )
+        info.recv_offsets = torch.tensor([0, s0, s0], dtype=torch.int64, device=device)
+
+    return info
+
+
+def _verify_exchange_round(exchanger, rank, device, n_local_pair, send_indices_pair, F, partition_info, step_tag=0.0):
+    """Run forward + backward and return True iff shapes and values match exactly."""
+    n_local = n_local_pair[rank]
+    peer_rank = 1 - rank
+    peer_indices = send_indices_pair[peer_rank]
+    total_recv = len(peer_indices)
+
+    local_features = torch.zeros(n_local, F, dtype=torch.float32, device=device)
+    for i in range(n_local):
+        local_features[i, :] = rank * 1000.0 + i + step_tag
+
+    output = exchanger.feature_push_forward(local_features, partition_info)
+    if output.shape != torch.Size((n_local + total_recv, F)):
+        return False
+    if not torch.allclose(output[:n_local], local_features):
+        return False
+
+    expected_ghost = torch.zeros(total_recv, F, dtype=torch.float32, device=device)
+    for i, idx in enumerate(peer_indices):
+        expected_ghost[i, :] = peer_rank * 1000.0 + idx + step_tag
+    if not torch.allclose(output[n_local:], expected_ghost):
+        return False
+
+    grad_output = torch.ones(n_local + total_recv, F, dtype=torch.float32, device=device)
+    grad_input = exchanger.feature_push_backward(grad_output, [n_local, F], partition_info)
+    expected_grad = torch.ones(n_local, F, dtype=torch.float32, device=device)
+    for idx in send_indices_pair[rank]:
+        expected_grad[idx, :] += 1.0
+    if not torch.allclose(grad_input, expected_grad):
+        return False
+
+    return True
+
+
+def _worker_halo_rebuild_reuses_handles(rank, world_size, result_dict):
+    """Worker: halo rebuilds within over-allocated capacity must not reallocate handles."""
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+
+    dist.init_process_group(
+        "nccl",
+        init_method="tcp://127.0.0.1:29504",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    F = 16
+    exchanger = GPUDirectExchanger(max_feature_dim=F, buffer_growth_factor=1.5)
+
+    n_local_1 = (50, 60)
+    sends_1 = ([0, 2, 4, 6, 8, 10, 12, 14], [1, 3, 5, 7, 9, 11, 13, 15, 17, 19])
+    info_1 = _build_custom_partition_info(rank, world_size, device, n_local_1, sends_1)
+    exchanger.setup_exchanger(F, info_1, device)
+
+    ok = True
+    for s in range(2):
+        ok = ok and _verify_exchange_round(
+            exchanger, rank, device, n_local_1, sends_1, F, info_1, step_tag=0.1 * s
+        )
+
+    # Halo rebuild: different send indices & slightly larger counts, still within 1.5x headroom
+    n_local_2 = (54, 62)
+    sends_2 = (
+        [1, 3, 5, 7, 9, 11, 13, 15, 17, 19, 21],
+        [0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22],
+    )
+    info_2 = _build_custom_partition_info(rank, world_size, device, n_local_2, sends_2)
+    exchanger.setup_exchanger(F, info_2, device)
+
+    for s in range(2):
+        ok = ok and _verify_exchange_round(
+            exchanger, rank, device, n_local_2, sends_2, F, info_2, step_tag=1.0 + 0.1 * s
+        )
+
+    # Second halo rebuild: smaller halo counts, still reusing same handles
+    n_local_3 = (48, 55)
+    sends_3 = ([5, 10, 15], [2, 4, 6, 8])
+    info_3 = _build_custom_partition_info(rank, world_size, device, n_local_3, sends_3)
+    exchanger.setup_exchanger(F, info_3, device)
+
+    for s in range(2):
+        ok = ok and _verify_exchange_round(
+            exchanger, rank, device, n_local_3, sends_3, F, info_3, step_tag=2.0 + 0.1 * s
+        )
+
+    torch.cuda.synchronize()
+    result_dict[rank] = {
+        "ok": ok,
+        "x_alloc_count": exchanger.exchanger.x_alloc_count(),
+        "grad_alloc_count": exchanger.exchanger.grad_alloc_count(),
+        "sync_alloc_count": exchanger.exchanger.sync_alloc_count(),
+        "x_cap": exchanger.exchanger.x_capacity_rows(),
+        "grad_cap": exchanger.exchanger.grad_capacity_rows(),
+    }
+    exchanger.teardown()
+    dist.destroy_process_group()
+
+
+def _worker_asymmetric_overflow(rank, world_size, result_dict):
+    """Worker: when only one rank overflows a buffer, only that buffer reallocates."""
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+
+    dist.init_process_group(
+        "nccl",
+        init_method="tcp://127.0.0.1:29505",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    F = 16
+    # growth_factor=1.0 forces exact-fit allocation so +2 atoms deterministically overflows.
+    exchanger = GPUDirectExchanger(max_feature_dim=F, buffer_growth_factor=1.0)
+
+    n_local_1 = (50, 60)
+    sends_1 = ([0, 2, 4, 6, 8], [1, 3, 5, 7, 9, 11])
+    info_1 = _build_custom_partition_info(rank, world_size, device, n_local_1, sends_1)
+    exchanger.setup_exchanger(F, info_1, device)
+
+    ok = _verify_exchange_round(exchanger, rank, device, n_local_1, sends_1, F, info_1, 0.0)
+
+    # Only rank 1 -> rank 0 grows (6 -> 10 atoms).
+    # Rank 0 x_buffer overflows (56 -> 60), rank 0 grad_recv_buffer stays 5 <= 5.
+    # Rank 1 x_buffer stays 65 <= 65, rank 1 grad_recv_buffer overflows (6 -> 10).
+    sends_2 = ([0, 2, 4, 6, 8], [1, 3, 5, 7, 9, 11, 13, 15, 17, 19])
+    info_2 = _build_custom_partition_info(rank, world_size, device, n_local_1, sends_2)
+    exchanger.setup_exchanger(F, info_2, device)
+
+    for s in range(2):
+        ok = ok and _verify_exchange_round(
+            exchanger, rank, device, n_local_1, sends_2, F, info_2, 1.0 + 0.1 * s
+        )
+
+    torch.cuda.synchronize()
+    result_dict[rank] = {
+        "ok": ok,
+        "x_alloc_count": exchanger.exchanger.x_alloc_count(),
+        "grad_alloc_count": exchanger.exchanger.grad_alloc_count(),
+        "sync_alloc_count": exchanger.exchanger.sync_alloc_count(),
+    }
+    exchanger.teardown()
+    dist.destroy_process_group()
+
+
+def _worker_feature_dim_growth(rank, world_size, result_dict):
+    """Worker: growing max_feature_dim reallocates x & grad buffers but preserves sync counter."""
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+
+    dist.init_process_group(
+        "nccl",
+        init_method="tcp://127.0.0.1:29506",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    n_local = (50, 60)
+    sends = ([0, 2, 4, 6, 8], [1, 3, 5, 7, 9, 11])
+    info = _build_custom_partition_info(rank, world_size, device, n_local, sends)
+
+    exchanger = GPUDirectExchanger(max_feature_dim=8, buffer_growth_factor=1.25)
+    exchanger.setup_exchanger(8, info, device)
+    ok = _verify_exchange_round(exchanger, rank, device, n_local, sends, 8, info, 0.0)
+
+    # Grow max_feature_dim from 8 -> 32
+    exchanger.setup_exchanger(32, info, device)
+    ok = ok and _verify_exchange_round(exchanger, rank, device, n_local, sends, 32, info, 1.0)
+    ok = ok and _verify_exchange_round(exchanger, rank, device, n_local, sends, 3, info, 2.0)
+
+    torch.cuda.synchronize()
+    result_dict[rank] = {
+        "ok": ok,
+        "x_alloc_count": exchanger.exchanger.x_alloc_count(),
+        "grad_alloc_count": exchanger.exchanger.grad_alloc_count(),
+        "sync_alloc_count": exchanger.exchanger.sync_alloc_count(),
+    }
+    exchanger.teardown()
+    dist.destroy_process_group()
+
+
 # ---------------------------------------------------------------------------
 # Test entry points
 # ---------------------------------------------------------------------------
@@ -404,8 +617,96 @@ def test_gpu_direct_exchanger_variable_message_sizes_2gpu():
         ], f"Rank {rank}: multi-size exchange failed on single exchanger"
 
 
+def test_gpu_direct_exchanger_halo_rebuild_reuses_handles_2gpu():
+    """Halo rebuilds within capacity reuse x, grad, and sync handles with zero reallocations."""
+    world_size = 2
+    mp.set_start_method("spawn", force=True)
+    manager = mp.Manager()
+    result_dict = manager.dict()
+
+    mp.spawn(
+        _worker_halo_rebuild_reuses_handles,
+        args=(world_size, result_dict),
+        nprocs=world_size,
+        join=True,
+    )
+
+    for rank in range(world_size):
+        r = result_dict[rank]
+        assert r["ok"], f"Rank {rank}: forward/backward mismatch after halo rebuild"
+        assert r["x_alloc_count"] == 1, f"Rank {rank}: unexpected x realloc ({r['x_alloc_count']})"
+        assert (
+            r["grad_alloc_count"] == 1
+        ), f"Rank {rank}: unexpected grad realloc ({r['grad_alloc_count']})"
+        assert (
+            r["sync_alloc_count"] == 1
+        ), f"Rank {rank}: unexpected sync realloc ({r['sync_alloc_count']})"
+
+
+def test_gpu_direct_exchanger_asymmetric_overflow_partial_realloc_2gpu():
+    """When only one rank overflows a buffer, only that buffer is reallocated and re-imported."""
+    world_size = 2
+    mp.set_start_method("spawn", force=True)
+    manager = mp.Manager()
+    result_dict = manager.dict()
+
+    mp.spawn(
+        _worker_asymmetric_overflow,
+        args=(world_size, result_dict),
+        nprocs=world_size,
+        join=True,
+    )
+
+    r0, r1 = result_dict[0], result_dict[1]
+    assert r0["ok"] and r1["ok"], "Forward/backward mismatch after asymmetric partial realloc"
+    assert r0["x_alloc_count"] == 2 and r0["grad_alloc_count"] == 1
+    assert r1["x_alloc_count"] == 1 and r1["grad_alloc_count"] == 2
+    assert r0["sync_alloc_count"] == 1 and r1["sync_alloc_count"] == 1
+
+
+def test_gpu_direct_exchanger_feature_dim_growth_2gpu():
+    """Growing max_feature_dim reallocates x & grad buffers while keeping sync counter alive."""
+    world_size = 2
+    mp.set_start_method("spawn", force=True)
+    manager = mp.Manager()
+    result_dict = manager.dict()
+
+    mp.spawn(
+        _worker_feature_dim_growth,
+        args=(world_size, result_dict),
+        nprocs=world_size,
+        join=True,
+    )
+
+    for rank in range(world_size):
+        r = result_dict[rank]
+        assert r["ok"], f"Rank {rank}: forward/backward mismatch after feature_dim growth"
+        assert r["x_alloc_count"] == 2
+        assert r["grad_alloc_count"] == 2
+        assert r["sync_alloc_count"] == 1
+
+
+def test_gpu_direct_exchanger_growth_factor_env_var(monkeypatch):
+    """DYNAMIS_EXCHANGER_BUFFER_GROWTH_FACTOR configures default buffer growth factor."""
+    monkeypatch.setenv("DYNAMIS_EXCHANGER_BUFFER_GROWTH_FACTOR", "1.75")
+    ex = GPUDirectExchanger()
+    assert ex.buffer_growth_factor == pytest.approx(1.75)
+
+    # Explicit constructor argument overrides the environment variable.
+    ex_explicit = GPUDirectExchanger(buffer_growth_factor=1.1)
+    assert ex_explicit.buffer_growth_factor == pytest.approx(1.1)
+
+    # Invalid values fail fast.
+    monkeypatch.setenv("DYNAMIS_EXCHANGER_BUFFER_GROWTH_FACTOR", "0.5")
+    with pytest.raises(RuntimeError):
+        GPUDirectExchanger()
+
+
 if __name__ == "__main__":
     test_gpu_direct_exchanger_forward_backward_2gpu()
     test_gpu_direct_exchanger_reset_buffers_2gpu()
     test_gpu_direct_exchanger_backward_without_forward_raises_2gpu()
     test_gpu_direct_exchanger_variable_message_sizes_2gpu()
+    test_gpu_direct_exchanger_halo_rebuild_reuses_handles_2gpu()
+    test_gpu_direct_exchanger_asymmetric_overflow_partial_realloc_2gpu()
+    test_gpu_direct_exchanger_feature_dim_growth_2gpu()

@@ -52,7 +52,15 @@ PYBIND11_MODULE(dynamis_model_impl, m)
             .def("clear_watchdog_flags", &dynamis_model::IPCExchanger::clear_watchdog_flags)
             .def("teardown", &dynamis_model::IPCExchanger::teardown)
             .def("is_setup", &dynamis_model::IPCExchanger::is_setup)
-            .def("use_fabric", &dynamis_model::IPCExchanger::use_fabric);
+            .def("use_fabric", &dynamis_model::IPCExchanger::use_fabric)
+            .def("buffer_growth_factor", &dynamis_model::IPCExchanger::buffer_growth_factor)
+            .def("set_buffer_growth_factor",
+                 &dynamis_model::IPCExchanger::set_buffer_growth_factor, py::arg("factor"))
+            .def("x_capacity_rows", &dynamis_model::IPCExchanger::x_capacity_rows)
+            .def("grad_capacity_rows", &dynamis_model::IPCExchanger::grad_capacity_rows)
+            .def("x_alloc_count", &dynamis_model::IPCExchanger::x_alloc_count)
+            .def("grad_alloc_count", &dynamis_model::IPCExchanger::grad_alloc_count)
+            .def("sync_alloc_count", &dynamis_model::IPCExchanger::sync_alloc_count);
 
     py::class_<dynamis_model::FeatureExchanger>(m, "FeatureExchanger")
             .def(py::init<const std::string &>(), py::arg("backend_type") = "ipc")
@@ -130,5 +138,13 @@ PYBIND11_MODULE(dynamis_model_impl, m)
             .def("num_local", &dynamis_model::FeatureExchanger::num_local)
             .def("set_ce_threshold_bytes", &dynamis_model::FeatureExchanger::set_ce_threshold_bytes,
                  py::arg("threshold"))
-            .def("ce_threshold_bytes", &dynamis_model::FeatureExchanger::ce_threshold_bytes);
+            .def("ce_threshold_bytes", &dynamis_model::FeatureExchanger::ce_threshold_bytes)
+            .def("buffer_growth_factor", &dynamis_model::FeatureExchanger::buffer_growth_factor)
+            .def("set_buffer_growth_factor",
+                 &dynamis_model::FeatureExchanger::set_buffer_growth_factor, py::arg("factor"))
+            .def("x_capacity_rows", &dynamis_model::FeatureExchanger::x_capacity_rows)
+            .def("grad_capacity_rows", &dynamis_model::FeatureExchanger::grad_capacity_rows)
+            .def("x_alloc_count", &dynamis_model::FeatureExchanger::x_alloc_count)
+            .def("grad_alloc_count", &dynamis_model::FeatureExchanger::grad_alloc_count)
+            .def("sync_alloc_count", &dynamis_model::FeatureExchanger::sync_alloc_count);
 }
