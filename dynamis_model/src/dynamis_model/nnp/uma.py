@@ -366,7 +366,11 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
             self.profiler.start("edge_embedding")
         with record_function("edge embedding"):
             dist_scaled = graph_dict["edge_distance"] / self.cutoff
-            edge_envelope = self.envelope(dist_scaled).reshape(-1, 1, 1)
+            edge_envelope = self.envelope(dist_scaled).reshape(-1, 1)
+            # The umas_fast_gpu backend packs wigner_inv into 2D [E, 35]; the others keep
+            # it 3D [E, L, L]. A [E, 1, 1] envelope would broadcast the 2D case to [E, E, 35].
+            if wigner_inv.ndim == 3:
+                edge_envelope = edge_envelope.unsqueeze(-1)
             edge_distance_embedding = self.distance_expansion(
                 graph_dict["edge_distance"]
             )
