@@ -478,7 +478,10 @@ def k2_kernel(
                 for lr_, rows_ in M1_ROWS + M2_ROWS + M0_ROWS:
                     for i_ in rows_:
                         cpf[(lr_, i_)] = c.sDv[lane * 81 + i_ * 9 + lr_].to(io_dtype)
-                d_full.release()
+                # sDv is released only at the end of the tile (step 5). Released here, the next tile's Dinv TMA
+                # could land before all of these shared loads had read sDv (they are not reliably ordered before
+                # the consumer's mbarrier arrive): in ~0.7 % of launches one tile's l = 2 rows (i = 4..8) used
+                # coefficients of the next tile -> whole-call graph replays were not bitwise repeatable
             # 1. gate (staged sigmoid) -> registers (FP16), this WG's channel half only
             for sb in cutlass.range_constexpr(8):
                 if cutlass.const_expr(mine(w, sb % 4)):
@@ -507,6 +510,8 @@ def k2_kernel(
                             if node >= 0:
                                 mNodeOut[node, n % 9, lane] = rAcc[k]
             y_full.release()
+            if cutlass.const_expr(w == 1):
+                d_full.release()   # last read of this tile's sDv coefficients was in step 4
 
     c.cluster_id = cluster_id
     c.num_pairs = num_pairs
