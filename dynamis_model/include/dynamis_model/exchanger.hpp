@@ -79,6 +79,8 @@ public:
     virtual int64_t x_alloc_count() const { return 0; }
     virtual int64_t grad_alloc_count() const { return 0; }
     virtual int64_t sync_alloc_count() const { return 0; }
+    virtual uint32_t push_count() const { return 0; }
+    virtual void set_counter_reset_threshold(uint32_t /*threshold*/) {}
 };
 
 // One-sided push communication backend over NVLink (CUDA IPC / Fabric Handles).
@@ -174,6 +176,8 @@ public:
     int64_t x_alloc_count() const override { return x_alloc_count_; }
     int64_t grad_alloc_count() const override { return grad_alloc_count_; }
     int64_t sync_alloc_count() const override { return sync_alloc_count_; }
+    uint32_t push_count() const override { return call_counter_; }
+    void set_counter_reset_threshold(uint32_t threshold) override;
 
 private:
     struct VmmMapping {
@@ -239,6 +243,7 @@ private:
     std::vector<CUdeviceptr> remote_counters_;
     std::vector<VmmMapping> remote_sync_mappings_;
     uint32_t call_counter_ = 0;
+    uint32_t counter_reset_threshold_ = (1u << 31);
     bool sync_setup_ = false;
     bool sync_use_fabric_ = false;
 
@@ -335,6 +340,12 @@ public:
     int64_t x_alloc_count() const { return backend_ ? backend_->x_alloc_count() : 0; }
     int64_t grad_alloc_count() const { return backend_ ? backend_->grad_alloc_count() : 0; }
     int64_t sync_alloc_count() const { return backend_ ? backend_->sync_alloc_count() : 0; }
+    uint32_t push_count() const { return backend_ ? backend_->push_count() : 0; }
+    void set_counter_reset_threshold(uint32_t threshold)
+    {
+        TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
+        backend_->set_counter_reset_threshold(threshold);
+    }
 
     // --- Legacy IPC setup helpers (retained for backward compatibility) ---
     std::vector<uint8_t> export_ipc_handle(torch::Tensor buffer);

@@ -322,6 +322,12 @@ void IPCExchanger::set_buffer_growth_factor(double factor)
     buffer_growth_factor_ = factor;
 }
 
+void IPCExchanger::set_counter_reset_threshold(uint32_t threshold)
+{
+    TORCH_CHECK(threshold > 0, "counter_reset_threshold must be positive");
+    counter_reset_threshold_ = threshold;
+}
+
 std::vector<uint8_t> IPCExchanger::export_ipc_handle(torch::Tensor buffer)
 {
     TORCH_CHECK(buffer.is_cuda(), "export_ipc_handle: buffer must be on CUDA device");
@@ -415,7 +421,8 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
 
     const bool realloc_x = !can_reuse || dim_grew || (x_rows_needed > x_cap_rows_);
     const bool realloc_grad = !can_reuse || dim_grew || (grad_rows_needed > grad_cap_rows_);
-    const bool realloc_sync = !can_reuse;
+    // Reset the uint32 sync counter before it can wrap and break CU_STREAM_WAIT_VALUE_GEQ.
+    const bool realloc_sync = !can_reuse || (call_counter_ >= counter_reset_threshold_);
 
     size_t fabric_granularity = 0;
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)

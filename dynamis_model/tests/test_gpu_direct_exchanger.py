@@ -520,6 +520,58 @@ def _worker_feature_dim_growth(rank, world_size, result_dict):
     dist.destroy_process_group()
 
 
+def _worker_counter_reset(rank, world_size, result_dict):
+    """Worker: sync counter resets cleanly at threshold without reallocating x/grad buffers."""
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+
+    dist.init_process_group(
+        "nccl",
+        init_method="tcp://127.0.0.1:29507",
+        rank=rank,
+        world_size=world_size,
+    )
+
+    F = 16
+    n_local = (50, 60)
+    sends = ([0, 2, 4, 6, 8], [1, 3, 5, 7, 9, 11])
+    info = _build_custom_partition_info(rank, world_size, device, n_local, sends)
+
+    exchanger = GPUDirectExchanger(max_feature_dim=F, buffer_growth_factor=1.5)
+    exchanger.exchanger.set_counter_reset_threshold(4)
+    exchanger.setup_exchanger(F, info, device)
+
+    ok = True
+    # 2 rounds * (1 forward + 1 backward) = 4 pushes == threshold
+    for s in range(2):
+        ok = ok and _verify_exchange_round(
+            exchanger, rank, device, n_local, sends, F, info, step_tag=0.1 * s
+        )
+    count_before = exchanger.exchanger.push_count()
+
+    # Re-setup at threshold must reset only the sync counter (x & grad stay at alloc count 1)
+    exchanger.setup_exchanger(F, info, device)
+    count_after_reset = exchanger.exchanger.push_count()
+
+    # Verify pushes continue working identically after counter reset
+    for s in range(2):
+        ok = ok and _verify_exchange_round(
+            exchanger, rank, device, n_local, sends, F, info, step_tag=1.0 + 0.1 * s
+        )
+
+    torch.cuda.synchronize()
+    result_dict[rank] = {
+        "ok": ok,
+        "count_before": count_before,
+        "count_after_reset": count_after_reset,
+        "x_alloc_count": exchanger.exchanger.x_alloc_count(),
+        "grad_alloc_count": exchanger.exchanger.grad_alloc_count(),
+        "sync_alloc_count": exchanger.exchanger.sync_alloc_count(),
+    }
+    exchanger.teardown()
+    dist.destroy_process_group()
+
+
 # ---------------------------------------------------------------------------
 # Test entry points
 # ---------------------------------------------------------------------------
@@ -684,6 +736,30 @@ def test_gpu_direct_exchanger_feature_dim_growth_2gpu():
         assert r["x_alloc_count"] == 2
         assert r["grad_alloc_count"] == 2
         assert r["sync_alloc_count"] == 1
+
+
+def test_gpu_direct_exchanger_counter_reset_2gpu():
+    """Reaching counter_reset_threshold resets only the sync counter and preserves x/grad buffers."""
+    world_size = 2
+    mp.set_start_method("spawn", force=True)
+    manager = mp.Manager()
+    result_dict = manager.dict()
+
+    mp.spawn(
+        _worker_counter_reset,
+        args=(world_size, result_dict),
+        nprocs=world_size,
+        join=True,
+    )
+
+    for rank in range(world_size):
+        r = result_dict[rank]
+        assert r["ok"], f"Rank {rank}: forward/backward mismatch across sync counter reset"
+        assert r["count_before"] == 4
+        assert r["count_after_reset"] == 0
+        assert r["x_alloc_count"] == 1
+        assert r["grad_alloc_count"] == 1
+        assert r["sync_alloc_count"] == 2
 
 
 def test_gpu_direct_exchanger_growth_factor_env_var(monkeypatch):

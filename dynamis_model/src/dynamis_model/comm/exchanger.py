@@ -371,6 +371,7 @@ class GPUDirectExchanger(Exchanger):
         self.grad_recv_buffer = None
         self._wired_flags = None
         self._fabric_verified_key: tuple[int, int] | None = None
+        self._fabric_verified_pg = None
 
     @property
     def buffer_growth_factor(self) -> float:
@@ -383,6 +384,7 @@ class GPUDirectExchanger(Exchanger):
         self.grad_recv_buffer = None
         self._wired_flags = None
         self._fabric_verified_key = None
+        self._fabric_verified_pg = None
         self.is_ipc_setup = False
 
     def feature_push_impl(
@@ -453,9 +455,13 @@ class GPUDirectExchanger(Exchanger):
 
         # Ensure every rank agrees on Fabric vs. legacy IPC before exporting handles
         # so a mixed IMEX / non-IMEX allocation fails cleanly instead of mismatching.
-        # Checked once per (world_size, device_index) lifecycle and reset on teardown.
+        # Checked once per (process_group, world_size, device_index) lifecycle and reset on teardown.
+        default_pg = dist.group.WORLD
         fabric_key = (world_size, int(device_index))
-        if self._fabric_verified_key != fabric_key:
+        if (
+            self._fabric_verified_pg is not default_pg
+            or self._fabric_verified_key != fabric_key
+        ):
             local_fabric = 1 if FeatureExchanger.supports_fabric_handles(device_index) else 0
             min_fabric = torch.tensor([local_fabric], dtype=torch.int32, device=resolved_device)
             max_fabric = min_fabric.clone()
@@ -469,6 +475,7 @@ class GPUDirectExchanger(Exchanger):
                     "or use PythonNCCLExchanger."
                 )
             self._fabric_verified_key = fabric_key
+            self._fabric_verified_pg = default_pg
 
         # Step 1: Allocate 2-slot max_feature_dim buffers and pack local metadata in C++
         local_meta_bytes = self.exchanger.prepare_setup(

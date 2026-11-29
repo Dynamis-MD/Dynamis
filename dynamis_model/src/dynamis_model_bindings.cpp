@@ -60,7 +60,10 @@ PYBIND11_MODULE(dynamis_model_impl, m)
             .def("grad_capacity_rows", &dynamis_model::IPCExchanger::grad_capacity_rows)
             .def("x_alloc_count", &dynamis_model::IPCExchanger::x_alloc_count)
             .def("grad_alloc_count", &dynamis_model::IPCExchanger::grad_alloc_count)
-            .def("sync_alloc_count", &dynamis_model::IPCExchanger::sync_alloc_count);
+            .def("sync_alloc_count", &dynamis_model::IPCExchanger::sync_alloc_count)
+            .def("push_count", &dynamis_model::IPCExchanger::push_count)
+            .def("set_counter_reset_threshold",
+                 &dynamis_model::IPCExchanger::set_counter_reset_threshold, py::arg("threshold"));
 
     py::class_<dynamis_model::FeatureExchanger>(m, "FeatureExchanger")
             .def(py::init<const std::string &>(), py::arg("backend_type") = "ipc")
@@ -146,5 +149,9 @@ PYBIND11_MODULE(dynamis_model_impl, m)
             .def("grad_capacity_rows", &dynamis_model::FeatureExchanger::grad_capacity_rows)
             .def("x_alloc_count", &dynamis_model::FeatureExchanger::x_alloc_count)
             .def("grad_alloc_count", &dynamis_model::FeatureExchanger::grad_alloc_count)
-            .def("sync_alloc_count", &dynamis_model::FeatureExchanger::sync_alloc_count);
+            .def("sync_alloc_count", &dynamis_model::FeatureExchanger::sync_alloc_count)
+            .def("push_count", &dynamis_model::FeatureExchanger::push_count)
+            .def("set_counter_reset_threshold",
+                 &dynamis_model::FeatureExchanger::set_counter_reset_threshold,
+                 py::arg("threshold"));
 }
