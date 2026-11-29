@@ -3,7 +3,7 @@
 Mimics MD halo rebuilds: every call gets a new random topology whose sizes jitter by
 +-``--jitter`` around a base (n_local atoms per rank, ``--halo`` atoms sent to each
 peer). Reports the per-call wall time (max over ranks) and how many calls reused the
-transport. Compare ``DYNAMIS_EXCHANGER_REUSE=0`` (full teardown + handle exchange on
+transport. Compare ``--no-reuse`` (full teardown + handle exchange on
 every call, the pre-reuse behaviour) with the default.
 
     torchrun --nproc-per-node 4 benchmarks/bench_exchanger_setup.py --n-local 512 --halo 300
@@ -50,6 +50,7 @@ def main():
     ap.add_argument("--max-feature-dim", type=int, default=1152)
     ap.add_argument("--calls", type=int, default=60)
     ap.add_argument("--warmup", type=int, default=5)
+    ap.add_argument("--no-reuse", action="store_true", help="GPUDirectExchanger(reuse=False): full setup on every call")
     args = ap.parse_args()
 
     local_rank = int(os.environ.get("LOCAL_RANK", 0))
@@ -58,7 +59,7 @@ def main():
     dist.init_process_group("nccl", device_id=device)
     rank, world = dist.get_rank(), dist.get_world_size()
 
-    ex = GPUDirectExchanger(max_feature_dim=args.max_feature_dim)
+    ex = GPUDirectExchanger(max_feature_dim=args.max_feature_dim, reuse=not args.no_reuse)
     times = []
     for i in range(args.warmup + args.calls):
         info = topology(i, world, rank, args.n_local, args.halo, args.jitter, device)
@@ -77,11 +78,11 @@ def main():
     dist.all_reduce(t, op=dist.ReduceOp.MAX)
     t = t.cpu().tolist()
     if rank == 0:
-        reuse = os.environ.get("DYNAMIS_EXCHANGER_REUSE", "1")
+        reuse = int(not args.no_reuse)
         n_full = getattr(ex, "n_full_setups", None)
         n_reused = getattr(ex, "n_reused_setups", None)
         print(
-            f"W={world} reuse_env={reuse} n_local={args.n_local} halo={args.halo} "
+            f"W={world} reuse={reuse} n_local={args.n_local} halo={args.halo} "
             f"maxF={args.max_feature_dim}: setup median {statistics.median(t) * 1e3:.3f} ms "
             f"mean {statistics.mean(t) * 1e3:.3f} ms p90 {sorted(t)[int(0.9 * len(t))] * 1e3:.3f} ms "
             f"(full={n_full} reused={n_reused} incl. warmup)"

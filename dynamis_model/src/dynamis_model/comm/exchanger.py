@@ -2,7 +2,6 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 import math
-import os
 from typing import TYPE_CHECKING
 
 import torch
@@ -355,16 +354,18 @@ class PythonNCCLExchanger(Exchanger):
         self.is_ipc_setup = False
 
 
-# (device_index, world_size) -> agreed Fabric flag. Fabric support is a property of the
-# process/driver, so the cross-rank agreement only needs to run once per device.
-_FABRIC_AGREEMENT: dict[tuple[int, int], bool] = {}
+# (device_index, world_size) -> (default process group, agreed Fabric flag). Fabric support is a
+# property of the process/driver, so the cross-rank agreement runs once per device and process group;
+# a re-initialised process group (destroy + init_process_group) agrees again on every rank.
+_FABRIC_AGREEMENT: dict[tuple[int, int], tuple[object, bool]] = {}
 
 
 def _agree_on_fabric(device_index: int, device: torch.device, world_size: int) -> bool:
     key = (device_index, world_size)
+    group = dist.group.WORLD
     cached = _FABRIC_AGREEMENT.get(key)
-    if cached is not None:
-        return cached
+    if cached is not None and cached[0] is group:
+        return cached[1]
     # Ensure every rank agrees on Fabric vs. legacy IPC before exporting handles
     # so a mixed IMEX / non-IMEX allocation fails cleanly instead of mismatching.
     local_fabric = 1 if FeatureExchanger.supports_fabric_handles(device_index) else 0
@@ -379,7 +380,7 @@ def _agree_on_fabric(device_index: int, device: torch.device, world_size: int) -
             "IMEX domain, set DYNAMIS_DISABLE_FABRIC=1 for single-node legacy IPC, "
             "or use PythonNCCLExchanger."
         )
-    _FABRIC_AGREEMENT[key] = bool(local_fabric)
+    _FABRIC_AGREEMENT[key] = (group, bool(local_fabric))
     return bool(local_fabric)
 
 
@@ -391,8 +392,10 @@ class GPUDirectExchanger(Exchanger):
     topology still fits, a re-setup only all-gathers the new CSR sizes and re-points the
     push targets. The buffers, sync counters (and their generation count) and peer
     mappings stay; only a capacity overflow, a wider ``max_feature_dim`` or a new
-    rank/world/device does the full teardown + handle exchange. Set
-    ``DYNAMIS_EXCHANGER_REUSE=0`` to force the full path on every call.
+    rank/world/device does the full teardown + handle exchange. ``reuse=False`` (same
+    value on every rank) forces the full path with exact-size buffers on every call.
+    Buffers never shrink: memory is ``capacity_headroom`` x the largest halo seen since
+    the last full setup.
 
     The push handshake waits on a uint32 generation count (``cuStreamWaitValue32`` GEQ)
     that only a full setup resets. Once it reaches ``counter_reset_threshold`` (2**31)
@@ -411,6 +414,7 @@ class GPUDirectExchanger(Exchanger):
         max_feature_dim: int | None = None,
         backend: str = "ipc",
         capacity_headroom: float = 1.25,
+        reuse: bool = True,
     ) -> None:
         super().__init__(max_feature_dim=max_feature_dim)
         self.exchanger = FeatureExchanger(backend)
@@ -418,7 +422,7 @@ class GPUDirectExchanger(Exchanger):
         self.grad_recv_buffer = None
         self._wired_flags = None
         self.capacity_headroom = float(capacity_headroom)
-        self.reuse_enabled = os.environ.get("DYNAMIS_EXCHANGER_REUSE", "1") != "0"
+        self.reuse_enabled = bool(reuse)
         # (rank, world_size, device_index, max_feature_dim) of the live connection.
         self._connection: tuple[int, int, int, int] | None = None
         self.n_full_setups = 0
@@ -547,10 +551,13 @@ class GPUDirectExchanger(Exchanger):
             and need_grad <= self.exchanger.grad_rows_cap
         ):
             # Reuse path: same buffers/counters/mappings, new offsets + indices only.
-            # Safe without a barrier: the all-gather above is a collective every rank
-            # reaches only after its previous push returned (each push waits on all peers'
-            # counters), so no peer still writes with the old targets; peers write the
-            # next slot only after their own update_offsets.
+            # No extra barrier needed, PROVIDED the pushes and this all-gather run on the
+            # same (current) CUDA stream on every rank: a peer's earlier pushes into our
+            # buffers precede its all-gather on its stream, the all-gather completes only
+            # once every rank's stream has reached it, and the .cpu() above waits for that.
+            # So no peer still writes with the old targets, and our earlier reads of the
+            # ghost rows are done before any peer can push with the new ones (it pushes
+            # only after its own update_offsets, i.e. after the same all-gather).
             self.exchanger.update_offsets(
                 partition_info,
                 all_num_local.tolist(),
