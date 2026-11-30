@@ -375,6 +375,11 @@ def k2_kernel(
         sv = cute.make_tensor(c.sZ.iterator + (full.index + zbase) * 4096 + c.lane * 8,
                               cute.make_layout((8, 4), stride=(1, 1024)))
         cute.autovec_copy(sv, cute.make_tensor(dst.iterator, cute.make_layout((8, 4))))
+        # the release (lane 0's mbarrier arrive) does not wait for these shared loads (no scoreboard wait in SASS), and
+        # with a full ring the zp / g TMA warp refills exactly this stage right after it: fence (MEMBAR.CTA + proxy
+        # fence) + warp sync first, else the stage can be overwritten before all lanes have read it
+        cute.arch.fence_proxy("async.shared", space="cta")
+        cute.arch.sync_warp()
         full.release()
         return zc
 
