@@ -40,7 +40,6 @@ std::vector<uint8_t> FeatureExchanger::prepare_setup(
     num_local_ = partition_info.partition_indices.numel();
     total_send_ = cpu_so.data_ptr<int64_t>()[world_size];
     total_recv_ = cpu_ro.data_ptr<int64_t>()[world_size];
-    max_feature_dim_ = max_feature_dim;
     num_slots_ = 2;
 
     send_local_indices_ =
@@ -48,8 +47,10 @@ std::vector<uint8_t> FeatureExchanger::prepare_setup(
                     .to(torch::Device(torch::kCUDA, device_index), torch::kInt64)
                     .contiguous();
 
-    return backend_->prepare_local_metadata(x_buffer_, grad_recv_buffer_, partition_info,
-                                            max_feature_dim, rank, world_size, device_index);
+    auto meta = backend_->prepare_local_metadata(x_buffer_, grad_recv_buffer_, partition_info,
+                                                 max_feature_dim, rank, world_size, device_index);
+    max_feature_dim_ = backend_->max_feature_dim();
+    return meta;
 }
 
 void FeatureExchanger::complete_setup(const std::vector<std::vector<uint8_t>> &all_rank_metadata)
@@ -89,10 +90,13 @@ torch::Tensor FeatureExchanger::feature_push_forward(const torch::Tensor &local_
         local_features.device().index()).stream();
 
     int64_t slot = (num_slots_ > 1) ? backend_->next_slot() : 0;
-    int64_t x_rows_per_slot = std::max<int64_t>(1, N_local + total_recv_);
+    int64_t x_rows_per_slot = x_buffer_.size(0) / num_slots_;
+    int64_t total_atoms = N_local + total_recv_;
+    TORCH_CHECK(total_atoms <= x_rows_per_slot,
+                "FeatureExchanger: active atom count (", total_atoms,
+                ") exceeds x_buffer slot capacity (", x_rows_per_slot, ")");
     auto x_slot = x_buffer_.narrow(0, slot * x_rows_per_slot, x_rows_per_slot);
 
-    int64_t total_atoms = N_local + total_recv_;
     auto x_view = x_slot.reshape({ -1 }).slice(0, 0, total_atoms * F).view({ total_atoms, F });
 
     if (N_local > 0) {
@@ -133,7 +137,10 @@ torch::Tensor FeatureExchanger::feature_push_backward(const torch::Tensor &grad_
     torch::Tensor grad_input = grad_output.narrow(0, 0, N_local).clone();
 
     if (total_send_ > 0) {
-        int64_t grad_rows_per_slot = std::max<int64_t>(1, total_send_);
+        int64_t grad_rows_per_slot = grad_recv_buffer_.size(0) / num_slots_;
+        TORCH_CHECK(total_send_ <= grad_rows_per_slot,
+                    "FeatureExchanger: total_send (", total_send_,
+                    ") exceeds grad_recv_buffer slot capacity (", grad_rows_per_slot, ")");
         auto grad_slot = grad_recv_buffer_.narrow(0, slot * grad_rows_per_slot, grad_rows_per_slot);
         auto grad_view = grad_slot.reshape({ -1 }).slice(0, 0, total_send_ * F).view({ total_send_, F });
         grad_input.index_add_(0, send_local_indices_, grad_view);

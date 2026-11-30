@@ -69,6 +69,18 @@ public:
     virtual void teardown() = 0;
     virtual bool is_setup() const = 0;
     virtual bool use_fabric() const { return false; }
+
+    // Buffer over-allocation configuration and observability.
+    virtual double buffer_growth_factor() const { return 1.0; }
+    virtual void set_buffer_growth_factor(double /*factor*/) {}
+    virtual int64_t max_feature_dim() const { return 0; }
+    virtual int64_t x_capacity_rows() const { return 0; }
+    virtual int64_t grad_capacity_rows() const { return 0; }
+    virtual int64_t x_alloc_count() const { return 0; }
+    virtual int64_t grad_alloc_count() const { return 0; }
+    virtual int64_t sync_alloc_count() const { return 0; }
+    virtual uint32_t push_count() const { return 0; }
+    virtual void set_counter_reset_threshold(uint32_t /*threshold*/) {}
 };
 
 // One-sided push communication backend over NVLink (CUDA IPC / Fabric Handles).
@@ -81,7 +93,7 @@ public:
 class IPCExchanger : public CommBackend
 {
 public:
-    IPCExchanger() = default;
+    IPCExchanger();
     ~IPCExchanger() override;
 
     // Check if fabric handles are supported on the device.
@@ -149,13 +161,23 @@ public:
 
     // Accessors
     int64_t feature_dim() const { return max_feature_dim_; }
-    int64_t max_feature_dim() const { return max_feature_dim_; }
+    int64_t max_feature_dim() const override { return max_feature_dim_; }
     int64_t num_local() const { return num_local_; }
     int64_t total_send() const { return total_send_; }
     int64_t total_recv() const { return total_recv_; }
     bool is_setup() const override { return is_setup_; }
     bool use_fabric() const override { return use_fabric_; }
     torch::Tensor send_local_indices() const { return send_local_indices_; }
+
+    double buffer_growth_factor() const override { return buffer_growth_factor_; }
+    void set_buffer_growth_factor(double factor) override;
+    int64_t x_capacity_rows() const override { return x_cap_rows_; }
+    int64_t grad_capacity_rows() const override { return grad_cap_rows_; }
+    int64_t x_alloc_count() const override { return x_alloc_count_; }
+    int64_t grad_alloc_count() const override { return grad_alloc_count_; }
+    int64_t sync_alloc_count() const override { return sync_alloc_count_; }
+    uint32_t push_count() const override { return call_counter_; }
+    void set_counter_reset_threshold(uint32_t threshold) override;
 
 private:
     struct VmmMapping {
@@ -174,9 +196,18 @@ private:
     int64_t total_send_ = 0;
     int64_t total_recv_ = 0;
     int64_t num_slots_ = 1;
+    int64_t x_cap_rows_ = 0;
+    int64_t grad_cap_rows_ = 0;
+    double buffer_growth_factor_ = 1.25;
+    int64_t x_alloc_count_ = 0;
+    int64_t grad_alloc_count_ = 0;
+    int64_t sync_alloc_count_ = 0;
     int device_id_ = 0;
     bool is_setup_ = false;
     bool use_fabric_ = false;
+
+    // Replaced local buffers kept alive across all_gather until connect() completes.
+    std::vector<torch::Tensor> pending_release_buffers_;
 
     // Host copies of CSR offsets cached during prepare_local_metadata
     torch::Tensor cpu_send_offsets_;
@@ -212,6 +243,7 @@ private:
     std::vector<CUdeviceptr> remote_counters_;
     std::vector<VmmMapping> remote_sync_mappings_;
     uint32_t call_counter_ = 0;
+    uint32_t counter_reset_threshold_ = (1u << 31);
     bool sync_setup_ = false;
     bool sync_use_fabric_ = false;
 
@@ -294,6 +326,26 @@ public:
     int64_t num_local() const { return num_local_; }
     void set_ce_threshold_bytes(int64_t t) { ce_threshold_bytes_ = t; }
     int64_t ce_threshold_bytes() const { return ce_threshold_bytes_; }
+    double buffer_growth_factor() const
+    {
+        return backend_ ? backend_->buffer_growth_factor() : 1.0;
+    }
+    void set_buffer_growth_factor(double factor)
+    {
+        TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
+        backend_->set_buffer_growth_factor(factor);
+    }
+    int64_t x_capacity_rows() const { return backend_ ? backend_->x_capacity_rows() : 0; }
+    int64_t grad_capacity_rows() const { return backend_ ? backend_->grad_capacity_rows() : 0; }
+    int64_t x_alloc_count() const { return backend_ ? backend_->x_alloc_count() : 0; }
+    int64_t grad_alloc_count() const { return backend_ ? backend_->grad_alloc_count() : 0; }
+    int64_t sync_alloc_count() const { return backend_ ? backend_->sync_alloc_count() : 0; }
+    uint32_t push_count() const { return backend_ ? backend_->push_count() : 0; }
+    void set_counter_reset_threshold(uint32_t threshold)
+    {
+        TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
+        backend_->set_counter_reset_threshold(threshold);
+    }
 
     // --- Legacy IPC setup helpers (retained for backward compatibility) ---
     std::vector<uint8_t> export_ipc_handle(torch::Tensor buffer);

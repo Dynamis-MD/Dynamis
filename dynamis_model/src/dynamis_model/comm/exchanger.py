@@ -361,12 +361,21 @@ class GPUDirectExchanger(Exchanger):
         self,
         max_feature_dim: int | None = None,
         backend: str = "ipc",
+        buffer_growth_factor: float | None = None,
     ) -> None:
         super().__init__(max_feature_dim=max_feature_dim)
         self.exchanger = FeatureExchanger(backend)
+        if buffer_growth_factor is not None:
+            self.exchanger.set_buffer_growth_factor(float(buffer_growth_factor))
         self.send_buffer = None
         self.grad_recv_buffer = None
         self._wired_flags = None
+        self._fabric_verified_key: tuple[int, int] | None = None
+        self._fabric_verified_pg = None
+
+    @property
+    def buffer_growth_factor(self) -> float:
+        return self.exchanger.buffer_growth_factor()
 
     def reset_buffers(self) -> None:
         """Tear down C++ transport buffers and reset setup state."""
@@ -374,6 +383,8 @@ class GPUDirectExchanger(Exchanger):
         self.send_buffer = None
         self.grad_recv_buffer = None
         self._wired_flags = None
+        self._fabric_verified_key = None
+        self._fabric_verified_pg = None
         self.is_ipc_setup = False
 
     def feature_push_impl(
@@ -444,18 +455,27 @@ class GPUDirectExchanger(Exchanger):
 
         # Ensure every rank agrees on Fabric vs. legacy IPC before exporting handles
         # so a mixed IMEX / non-IMEX allocation fails cleanly instead of mismatching.
-        local_fabric = 1 if FeatureExchanger.supports_fabric_handles(device_index) else 0
-        min_fabric = torch.tensor([local_fabric], dtype=torch.int32, device=resolved_device)
-        max_fabric = min_fabric.clone()
-        dist.all_reduce(min_fabric, op=dist.ReduceOp.MIN)
-        dist.all_reduce(max_fabric, op=dist.ReduceOp.MAX)
-        if int(min_fabric.item()) != int(max_fabric.item()):
-            raise RuntimeError(
-                "Inconsistent CUDA Fabric (MNNVL/IMEX) support across ranks: some ranks "
-                "have IMEX/Fabric active while others do not. Ensure all nodes share an "
-                "IMEX domain, set DYNAMIS_DISABLE_FABRIC=1 for single-node legacy IPC, "
-                "or use PythonNCCLExchanger."
-            )
+        # Checked once per (process_group, world_size, device_index) lifecycle and reset on teardown.
+        default_pg = dist.group.WORLD
+        fabric_key = (world_size, int(device_index))
+        if (
+            self._fabric_verified_pg is not default_pg
+            or self._fabric_verified_key != fabric_key
+        ):
+            local_fabric = 1 if FeatureExchanger.supports_fabric_handles(device_index) else 0
+            min_fabric = torch.tensor([local_fabric], dtype=torch.int32, device=resolved_device)
+            max_fabric = min_fabric.clone()
+            dist.all_reduce(min_fabric, op=dist.ReduceOp.MIN)
+            dist.all_reduce(max_fabric, op=dist.ReduceOp.MAX)
+            if int(min_fabric.item()) != int(max_fabric.item()):
+                raise RuntimeError(
+                    "Inconsistent CUDA Fabric (MNNVL/IMEX) support across ranks: some ranks "
+                    "have IMEX/Fabric active while others do not. Ensure all nodes share an "
+                    "IMEX domain, set DYNAMIS_DISABLE_FABRIC=1 for single-node legacy IPC, "
+                    "or use PythonNCCLExchanger."
+                )
+            self._fabric_verified_key = fabric_key
+            self._fabric_verified_pg = default_pg
 
         # Step 1: Allocate 2-slot max_feature_dim buffers and pack local metadata in C++
         local_meta_bytes = self.exchanger.prepare_setup(
