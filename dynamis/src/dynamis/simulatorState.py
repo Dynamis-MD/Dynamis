@@ -31,9 +31,11 @@ class SimState:
         simulation_config: SimulationConfig,
         distributed_environment: DistEnvironment,
         device: Optional[torch.device] = None,
+        edge_weighted_partition: bool = True,
     ):
 
         self.device = device
+        self.edge_weighted_partition = bool(edge_weighted_partition)
 
         # Initialize distributed environment and set device
         self.dist_env_obj = distributed_environment
@@ -44,7 +46,9 @@ class SimState:
 
         self.partitioner = partitioner
 
-        partition_info = partitioner.partition(molecular_system, self.dist_env_obj)
+        partition_info = self._run_partition(
+            partitioner, molecular_system, self.dist_env_obj, simulation_config
+        )
         partitioner.build_halo_maps(
             partition_info, molecular_system, self.dist_env_obj, simulation_config
         )
@@ -69,6 +73,30 @@ class SimState:
         self._ref_positions: Optional[torch.Tensor] = None
         self._prev_velocities: Optional[torch.Tensor] = None
         self.snapshot_reference_positions()
+
+    def _run_partition(
+        self,
+        partitioner: ABSTRACT_PARTITIONERS,
+        molecular_system: MolecularInfo,
+        dist_env: DistEnvironment,
+        sim_config: SimulationConfig,
+    ) -> PartitionMessagePassingInfo:
+        """Dispatch to 3-arg edge-weighted partitioning when enabled and supported.
+
+        SFCPartitioner and KDTreePartitioner auto-compute per-atom edge weights
+        via CUDA radius_graph_pbc when given ``sim_config``. SimpleSpatialPartitioner
+        and CPU-only runs fall back to the 2-arg atom-count overload.
+        """
+        inner = getattr(partitioner, "_inner", partitioner)
+        use_edge_weights = (
+            self.edge_weighted_partition
+            and not isinstance(inner, SimpleSpatialPartitioner)
+            and molecular_system.atom_positions.is_cuda
+            and float(sim_config.cutoff) > 0.0
+        )
+        if use_edge_weights:
+            return partitioner.partition(molecular_system, dist_env, sim_config)
+        return partitioner.partition(molecular_system, dist_env)
 
     def setup_mass_and_forces(self, partition_info, molecular_system):
         local_molecular_info = MolecularInfo()
@@ -184,7 +212,9 @@ class SimState:
 
         self.partitioner = paritioner if paritioner is not None else self.partitioner
         # Re-partition on the updated positions and rebuild halo maps.
-        new_partition_info = self.partitioner.partition(global_mol_info, dist_env)
+        new_partition_info = self._run_partition(
+            self.partitioner, global_mol_info, dist_env, self.sim_config
+        )
         self.partitioner.build_halo_maps(
             new_partition_info, global_mol_info, dist_env, self.sim_config
         )

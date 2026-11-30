@@ -255,6 +255,7 @@ class Simulator:
             simulation_config=self._get_simulation_config(),
             distributed_environment=self._get_dist_environment(),
             device=device,
+            edge_weighted_partition=self.config.edge_weighted_partition,
         )
         self._reset_drift_flags()  # SimState latched fresh reference positions
         # Once the state is initialized, we can initialize the model buffers based on the local partition info
