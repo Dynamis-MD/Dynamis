@@ -73,7 +73,7 @@ def _port():
 
 @cuda
 @pytest.mark.skipif(not os.path.exists(XYZ), reason="needs the CH4 2k structure ($DYNAMIS_DATA_DIR)")
-@pytest.mark.parametrize("fused", [False], ids=["stock"])  # the fused path adds "fused"
+@pytest.mark.parametrize("fused", [False, True], ids=["stock", "fused"])
 def test_uma_translation_invariance(fused, monkeypatch):
     if fused and torch.cuda.get_device_capability()[0] < 10:
         pytest.skip("fused UMA edge blocks need sm_100")
@@ -101,8 +101,7 @@ def test_uma_translation_invariance(fused, monkeypatch):
     try:
         settings = InferenceSettings(tf32=True, merge_mole=True, compile=False, activation_checkpointing=False,
                                      external_graph_gen=True)
-        model = UMAModel("uma-s-1p2", dataset="omol", device="cuda", inference_settings=settings,
-                         **({"fused": True} if fused else {}))
+        model = UMAModel("uma-s-1p2", dataset="omol", device="cuda", inference_settings=settings, fused=fused)
         L = float(read(XYZ).cell.array[0, 0])
         cfg = SimulatorConfig(timestep_fs=0.5, total_steps=0, initial_temperature_K=298.0, side_length_angstrom=L, cutoff_angstrom=CUTOFF,
                               rebalance_interval=0, traj_interval=0, log_interval=0,

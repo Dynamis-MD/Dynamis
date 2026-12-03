@@ -18,7 +18,7 @@ def missing_requirements() -> list:
         cap = "sm_%d%d" % torch.cuda.get_device_capability()
         missing.append(f"a Blackwell sm_100 GPU (B200 / GB200); this GPU is {cap}")
     if importlib.util.find_spec("cutlass") is None:
-        missing.append("the CuTe DSL (pip install nvidia-cutlass-dsl)")
+        missing.append("the CuTe DSL (pip install 'dynamis_model[uma-fused]', i.e. nvidia-cutlass-dsl[cu13]==4.8.1)")
     if importlib.util.find_spec("triton") is None:
         missing.append("Triton")
     if shutil.which("nvcc") is None:

@@ -94,6 +94,30 @@ python -m build --wheel
 
 ---
 
+## Compile cache and reproducibility (UMA)
+
+`UMAModel` (compiled fairchem settings and the fused path) makes inductor's numerics independent of its cache and
+keeps a **persistent** inductor cache (`src/dynamis_model/compile_cache.py` has the details):
+
+* Fixed reduction configs: Triton reduction configs (summation orders) are chosen by a fixed rule (the filter of
+  inductor's deterministic mode) instead of by timing. With timing-based autotuning, the choice was stored in the
+  cache keyed only by the kernel source, so the bits depended on which process (system size, code version, GPU
+  load) had compiled a kernel first; independent cold caches gave forces up to 5e-3 eV/A apart. Now energies /
+  forces are the same with an empty, a dedicated or a shared cache.
+* Size tag: compiled-graph entries are keyed by the node count (a 2k run never loads a graph compiled for 16k).
+* The cache only saves compile time (~1-2 min for UMA-s). Entries apply to the same GPU model and torch/triton build.
+
+| env | default | meaning |
+|---|---|---|
+| `TORCHINDUCTOR_CACHE_DIR` | unset | if set (to anything but torch's `/tmp/torchinductor_<user>` default) it is used as is |
+| `DYNAMIS_COMPILE_CACHE_DIR` | `$XDG_CACHE_HOME/dynamis/inductor` (`~/.cache/dynamis/inductor`) | cache directory otherwise |
+| `DYNAMIS_COMPILE_CACHE` | `1` | `0`: leave torch's cache location and cache switches untouched |
+
+The FP64 energy head (`UMAModel(energy_head_fp64=True)`, default) and the other `UMAModel` switches are listed in
+`docs/uma_fused/README.md`.
+
+---
+
 ## Implementing a New Model
 
 Subclass `DynamisModel` and implement `__call__`. The implementation is responsible for:

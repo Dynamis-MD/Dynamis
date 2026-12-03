@@ -5,13 +5,13 @@ import torch
 
 from dynamis_state import (
     DynamisState,
-    PartitionMessagePassingInfo,
     Timer,
     TimerClass,
     Where,
 )
 from torch.autograd import Function
 from dynamis_model.comm.exchanger import Exchanger
+from dynamis_model.comm.graph_break import run_eager
 from typing import Tuple
 
 
@@ -37,8 +37,6 @@ class FeaturePushToExchange(Function):
         ctx._features_to_push_shape = features_to_push.shape
         ctx._exchanger = exchanger
 
-        partition_info: PartitionMessagePassingInfo = state.local_partition_info
-
         # Callers must push a 2-D [n_local, feature_dim] tensor, one row per local
         # atom. feature_push_forward reads feature_dim off the last axis to size
         # the IPC buffers, so any other rank silently mis-sizes them instead of
@@ -54,8 +52,9 @@ class FeaturePushToExchange(Function):
 
         t = Timer()
         t.start("halo_exchange", TimerClass.Comm, Where.Device)
-        received_features = exchanger.feature_push_forward(
-            features_to_push, partition_info
+        # the partition info is read when the push runs: a graph replay re-runs it after later halo rebuilds
+        received_features = run_eager(
+            lambda x: exchanger.feature_push_forward(x, state.local_partition_info), features_to_push
         )
         t.stop()
 
@@ -87,9 +86,10 @@ class FeaturePushToExchange(Function):
             Where.Device,
             parent_id=getattr(ctx, "_timing_parent_span", 0),
         )
-        recevied_features_grad = exchanger.feature_push_backward(
-            grad_output, input_feature_shape, state.local_partition_info
+        received_features_grad = run_eager(
+            lambda g: exchanger.feature_push_backward(g, input_feature_shape, state.local_partition_info),
+            grad_output,
         )
         t.stop()
 
-        return recevied_features_grad, None, None  # No gradients for state or exchanger
+        return received_features_grad, None, None  # No gradients for state or exchanger

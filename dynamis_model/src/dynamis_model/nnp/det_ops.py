@@ -24,9 +24,9 @@ fixed_inductor_reduction_configs() / fixed_inductor_reduction_configs_patch()
     inductor picks one config per reduction kernel by a fixed rule instead of by timing (process to process):
     process-wide setter / a torch._inductor.config.patch context (what UMAModel(deterministic=True) uses).
 
-DET_ITEMS / DEFAULT_DET_ITEMS / ALL_DET_ITEMS
+DET_ITEMS / DEFAULT_DET_ITEMS / FUSED_DET_ITEMS / ALL_DET_ITEMS
     The determinism items of UMAModel: ALL with deterministic=True (bitwise reproducible, W = 1, also across
-    processes), DEFAULT otherwise (only the free ones). See docs/uma_stock_changes.md for the cost of each.
+    processes), DEFAULT otherwise (only the free ones); FUSED is added with fused=True. See docs/uma_stock_changes.md for the cost of each.
 """
 import torch
 
@@ -226,6 +226,9 @@ def patch_execution_backend(root: torch.nn.Module) -> int:
 DET_ITEMS = ("gamma0", "pos_diff", "gate", "fixed_sums", "backend", "inductor")
 ALL_DET_ITEMS = frozenset(DET_ITEMS)
 DEFAULT_DET_ITEMS = frozenset({"gamma0", "fixed_sums"})   # free (measured <= ~1 %) and physics-neutral
+# added on UMAModel(fused=True) (whatever `deterministic`): the fused edge kernels are atomic-free, these two remove the
+# fp32 atomics left in its non-fused parts -> fused calls / CUDA-graph replays stay bitwise repeatable (the goldens)
+FUSED_DET_ITEMS = frozenset({"pos_diff", "gate"})
 
 
 # ------------------------------------------------------------------------------------------ inductor
@@ -255,7 +258,9 @@ def fixed_inductor_reduction_configs() -> None:
     ``torch.use_deterministic_algorithms(prior)``). ``dynamic_scale_rblock`` (an uncached timing-based RBLOCK choice
     at the first launch) is turned off. Pointwise kernels are still autotuned: without atomics their config does not
     change the values. Process-wide inductor settings; idempotent; call before the first compiled call.
-    UMAModel(deterministic=True) uses the scoped fixed_inductor_reduction_configs_patch() instead."""
+    Called process-wide by compile_cache.configure_compile_cache() (at import of dynamis_model.nnp.uma: the persistent
+    compile cache must not hold timing-dependent picks), so it applies to every UMAModel, not only deterministic=True;
+    UMAModel(deterministic=True) also enters the scoped fixed_inductor_reduction_configs_patch() while compiling."""
     import torch._inductor.config as ic
     tc = getattr(ic, "test_configs", None)
     if hasattr(tc, "force_filter_reduction_configs"):
