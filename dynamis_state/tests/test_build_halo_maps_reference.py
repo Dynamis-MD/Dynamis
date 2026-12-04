@@ -20,17 +20,21 @@ from dynamis_state import (
 
 requires_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required")
 
-BOX = 30.0
+BOX = 45.0
 CUTOFF, SKIN = 6.0, 0.5
 
 
-def _state(n: int, device) -> MolecularInfo:
+TRICLINIC = [[BOX, 0.0, 0.0], [7.3, BOX - 1.9, 0.0], [-4.2, 5.9, BOX - 3.3]]
+
+
+def _state(n: int, device, cell=None) -> MolecularInfo:
     g = torch.Generator().manual_seed(7)
     s = MolecularInfo()
     s.num_atoms = n
     s.atom_vertex_numbers = torch.arange(n, device=device)
     # Some atoms outside [0, BOX): positions are never wrapped during a run.
-    s.atom_positions = (torch.rand(n, 3, generator=g) * 1.2 - 0.1).mul(BOX).to(device)
+    cell = torch.eye(3) * BOX if cell is None else torch.tensor(cell)
+    s.atom_positions = ((torch.rand(n, 3, generator=g) * 1.2 - 0.1) @ cell).to(device)
     s.atom_velocities = torch.zeros(n, 3, device=device)
     s.atom_types = torch.ones(n, dtype=torch.long, device=device)
     return s
@@ -43,10 +47,10 @@ def _env(rank: int, world_size: int) -> DistEnvironment:
     return env
 
 
-def _config(device) -> SimulationConfig:
+def _config(device, cell=None) -> SimulationConfig:
     c = SimulationConfig()
     c.cutoff, c.ghost_cutoff_buffer = CUTOFF, SKIN
-    c.cell = (torch.eye(3) * BOX).to(device)
+    c.cell = (torch.eye(3) * BOX if cell is None else torch.tensor(cell)).to(device)
     c.pbc = torch.tensor([True, True, True], device=device)
     return c
 
@@ -82,13 +86,14 @@ def _reference(pid, pos, cfg, R, W):
 
 
 @requires_cuda
-@pytest.mark.parametrize("W", [2, 4, 7])
+@pytest.mark.parametrize("cell", [None, TRICLINIC], ids=["cubic", "triclinic"])
+@pytest.mark.parametrize("W", [2, 4, 7, 16])
 @pytest.mark.parametrize(
     "make", [lambda: SFCPartitioner(SFCCurveType.Morton), KDTreePartitioner], ids=["sfc", "kdtree"]
 )
-def test_matches_global_algorithm(W, make):
+def test_matches_global_algorithm(W, make, cell):
     device = torch.device("cuda")
-    state, cfg = _state(3000, device), _config(device)
+    state, cfg = _state(6000, device, cell), _config(device, cell)
     for R in range(W):
         env = _env(R, W)
         p = make()
