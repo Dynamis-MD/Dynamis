@@ -6,8 +6,8 @@ from dynamis_integrator._data_check import (
     check_mass_shape,
     check_shapes_match,
 )
-from dynamis_integrator.integrator import DynamisIntegrator
-from dynamis_state import ATOMIC_MASSES, DynamisState
+from dynamis_integrator.integrator import DynamisIntegrator, per_atom_masses
+from dynamis_state import DynamisState
 from dynamis_model import DynamisModel
 
 
@@ -85,9 +85,7 @@ class Verlet(DynamisIntegrator):
             step_size = self.dt
 
         state = dist_state.local_molecular_info
-        atom_masses = ATOMIC_MASSES.to(state.atom_positions.device)[
-            state.atom_types.reshape(-1).to(torch.long)
-        ]
+        atom_masses = per_atom_masses(state.atom_types)
 
         # 0. Compute forces (skipped after first step — prev_forces reused)
         if self.prev_forces is None:

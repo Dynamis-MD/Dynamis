@@ -1,8 +1,20 @@
 import functools
 from abc import ABC, abstractmethod
-from dynamis_state import DynamisState, Timer, TimerClass, Where
+from dynamis_state import ATOMIC_MASSES, DynamisState, Timer, TimerClass, Where
 import torch
-from typing import Tuple
+from typing import Dict, Tuple
+
+# Device copies of ATOMIC_MASSES: a per-step copy from pageable host memory blocks the host.
+_MASS_TABLES: Dict[torch.device, torch.Tensor] = {}
+
+
+def per_atom_masses(atom_types: torch.Tensor) -> torch.Tensor:
+    """Per-atom masses for ``atom_types`` ([N], any integer dtype), on its device."""
+    table = _MASS_TABLES.get(atom_types.device)
+    if table is None:
+        table = ATOMIC_MASSES.to(atom_types.device)
+        _MASS_TABLES[atom_types.device] = table
+    return table[atom_types.reshape(-1).to(torch.long)]
 
 
 def _timed_integrator_step(fn):

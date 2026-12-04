@@ -6,8 +6,8 @@ from dynamis_integrator._data_check import (
     check_mass_shape,
     check_shapes_match,
 )
-from dynamis_integrator.integrator import DynamisIntegrator
-from dynamis_state import ATOMIC_MASSES, DynamisState
+from dynamis_integrator.integrator import DynamisIntegrator, per_atom_masses
+from dynamis_state import DynamisState
 from dynamis_model import DynamisModel
 
 
@@ -96,9 +96,7 @@ class Langevin(DynamisIntegrator):
 
         # Langevin requires normally distributed noise for thermal kicks
         noise1 = torch.randn_like(state.atom_velocities)
-        atom_masses = ATOMIC_MASSES.to(state.atom_positions.device)[
-            state.atom_types.reshape(-1).to(torch.long)
-        ]
+        atom_masses = per_atom_masses(state.atom_types)
 
         if self.prev_forces is None:
             _, atom_forces = self._compute_force(dist_state, model)

@@ -6,8 +6,8 @@ from dynamis_integrator._data_check import (
     check_mass_shape,
     check_shapes_match,
 )
-from dynamis_integrator.integrator import DynamisIntegrator
-from dynamis_state import ATOMIC_MASSES, DynamisState
+from dynamis_integrator.integrator import DynamisIntegrator, per_atom_masses
+from dynamis_state import DynamisState
 from dynamis_model import DynamisModel
 
 
@@ -63,9 +63,7 @@ class Euler(DynamisIntegrator):
         else:
             step_size = self.dt
 
-        atom_masses = ATOMIC_MASSES.to(molecular_info.atom_positions.device)[
-            molecular_info.atom_types.reshape(-1).to(torch.long)
-        ]
+        atom_masses = per_atom_masses(molecular_info.atom_types)
 
         self.step_(
             molecular_info.atom_positions,
