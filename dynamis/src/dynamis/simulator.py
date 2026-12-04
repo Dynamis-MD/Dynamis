@@ -388,8 +388,7 @@ class Simulator:
 
     def _reset_drift_flags(self) -> None:
         if self._drift_flags is not None:
-            self._drift_flags.local.zero_()
-            self._drift_flags.global_.zero_()
+            self._drift_flags.clear()
 
     def update_drift_flag(self) -> None:
         """Write this rank's drift word from the current positions and velocities
@@ -399,6 +398,7 @@ class Simulator:
             self.state.write_local_drift_flag(
                 self._drift_flags.local, self._drift_threshold, self._drift_dt
             )
+            self._drift_flags.arm()
 
     def _global_drift_word(self) -> int:
         """OR over all ranks of the drift words written during the last step."""
@@ -414,7 +414,7 @@ class Simulator:
             dist.all_reduce(bits, op=dist.ReduceOp.MAX)
             b = bits.tolist()
             return b[0] * DRIFT_TRIP + b[1] * DRIFT_BREACH
-        return int(flags.global_.item())
+        return flags.read_global()
 
     def drift_watchdog_tripped(self) -> bool:
         """Call between steps, after at least one step. True on every rank, or on none,

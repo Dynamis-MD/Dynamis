@@ -285,3 +285,25 @@ def test_new_simulator_starts_clean(make_simulator):
     assert flags.n_wired > 0
     assert sim.drift_watchdog_tripped() is False
     assert sim._drift_mode == "piggyback"
+
+
+def test_boundary_read_does_not_drain_the_queue(make_simulator):
+    """The step-boundary read waits only for the step's first push: GPU work queued
+    after it (the rest of the forward, the next step's launches) keeps running."""
+    import time
+
+    sim = make_simulator(threshold=1e9)
+    for _ in range(3):
+        sim.step()
+        sim.drift_watchdog_tripped()
+    sim.step()
+    torch.cuda.synchronize()
+    flags = sim._drift_flags
+    assert flags.captured
+    torch.cuda._sleep(500_000_000)  # ~0.3 s of queued GPU work after the push
+    t0 = time.perf_counter()
+    tripped = sim.drift_watchdog_tripped()
+    waited = time.perf_counter() - t0
+    assert tripped is False
+    assert waited < 0.05, f"boundary read waited {waited * 1e3:.1f} ms on later GPU work"
+    assert flags.read_global() == int(flags.global_.item())

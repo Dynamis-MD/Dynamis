@@ -39,6 +39,40 @@ class DriftFlags:
     n_wired: int = (
         0  # exchangers that have picked these flags up (0 => none carry them)
     )
+    # Host copy of global_, taken after the first push following arm(). Every push
+    # of a step carries the same local word, so that copy is already the step's
+    # result; reading it waits for that push only, not for the rest of the step.
+    host: Optional[torch.Tensor] = None  # pinned int32 [1]
+    event: Optional[torch.cuda.Event] = None
+    armed: bool = False
+    captured: bool = False
+
+    def arm(self) -> None:
+        """Capture global_ to the host after the next push (call after writing local)."""
+        self.armed, self.captured = True, False
+
+    def capture(self) -> None:
+        """Called by an exchanger after each push that carried the flags."""
+        if not self.armed:
+            return
+        if self.host is None:
+            self.host = torch.empty(1, dtype=torch.int32, pin_memory=True)
+            self.event = torch.cuda.Event()
+        self.host.copy_(self.global_, non_blocking=True)
+        self.event.record()
+        self.armed, self.captured = False, True
+
+    def read_global(self) -> int:
+        """global_ as of the last captured push, else (no push since arm()) a blocking read."""
+        if self.captured:
+            self.event.synchronize()
+            return int(self.host[0])
+        return int(self.global_.item())
+
+    def clear(self) -> None:
+        self.local.zero_()
+        self.global_.zero_()
+        self.armed = self.captured = False
 
 
 _REGISTRY: Dict[torch.device, DriftFlags] = {}

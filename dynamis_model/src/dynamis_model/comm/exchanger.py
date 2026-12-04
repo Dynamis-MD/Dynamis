@@ -407,7 +407,10 @@ class GPUDirectExchanger(Exchanger):
         partition_info: PartitionMessagePassingInfo,
     ) -> torch.Tensor:
         self._wire_drift_flags(features_to_push.device)
-        return self.exchanger.feature_push_forward(features_to_push)
+        out = self.exchanger.feature_push_forward(features_to_push)
+        if self._wired_flags is not None:
+            self._wired_flags.capture()
+        return out
 
     def feature_push_backward_impl(
         self,
