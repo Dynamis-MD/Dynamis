@@ -8,6 +8,7 @@ from dynamis_state import (
     SimpleSpatialPartitioner,
     KDTreePartitioner,
 )
+from dynamis_state.dynamis_state_impl import write_drift_flag
 import torch
 import torch.distributed as dist
 from typing import Union, Literal, Optional
@@ -70,6 +71,7 @@ class SimState:
         # repartition. The local atom set and its order stay fixed until the next
         # repartition (the integrator writes in place; nothing reorders), so drift is
         # an elementwise difference against this snapshot.
+        self._gather_layout = None  # see _make_gather_layout
         self._ref_positions: Optional[torch.Tensor] = None
         self._prev_velocities: Optional[torch.Tensor] = None
         self.snapshot_reference_positions()
@@ -221,6 +223,7 @@ class SimState:
 
         self._state.local_partition_info = new_partition_info
         self._state.global_molecular_info = global_mol_info
+        self._gather_layout = None
         self.parition_info = new_partition_info
 
         self._state.local_molecular_info = self.setup_mass_and_forces(
@@ -245,20 +248,9 @@ class SimState:
         if self.world_size == 1:
             global_mol_info.atom_positions[info.partition_indices] = local_positions
         else:
-            owner = info.partition_id
-            # Every rank's atoms in ascending global-ID order: one stable sort, one sync.
-            order = torch.argsort(owner, stable=True)
-            counts = torch.bincount(owner, minlength=self.world_size).tolist()
-            starts = [0]
-            for c in counts:
-                starts.append(starts[-1] + c)
-            ids = [order[starts[r] : starts[r + 1]] for r in range(self.world_size)]
-            # Local arrays follow partition_indices; build_halo_maps indexes local atoms
-            # in ascending-ID order. Both must agree for the send lists to be right.
-            assert torch.equal(
-                ids[self.global_rank], info.partition_indices
-            ), "partition_indices is not in ascending global-ID order"
-            m = max(counts)
+            if self._gather_layout is None:
+                self._gather_layout = self._make_gather_layout(info)
+            counts, m, order, rows = self._gather_layout
             buf = local_positions.new_zeros((m, 3))
             buf[: counts[self.global_rank]] = local_positions
             gathered = local_positions.new_empty((self.world_size * m, 3))
@@ -266,14 +258,38 @@ class SimState:
             full = local_positions.new_empty(
                 (global_mol_info.atom_positions.shape[0], 3)
             )
-            for r in range(self.world_size):
-                full[ids[r]] = gathered[r * m : r * m + counts[r]]
+            full[order] = gathered[rows]
             global_mol_info.atom_positions = full
 
         self.partitioner.build_halo_maps(
             info, global_mol_info, self.dist_env, self.sim_config
         )
         self.snapshot_reference_positions()
+
+    def _make_gather_layout(self, info: PartitionMessagePassingInfo):
+        """Where every rank's atoms land in the padded all-gather of the halo-only
+        rebuild. Depends only on ownership, so it is computed once per partition."""
+        owner = info.partition_id
+        # Every rank's atoms in ascending global-ID order: one stable sort, one sync.
+        order = torch.argsort(owner, stable=True)
+        counts = torch.bincount(owner, minlength=self.world_size).tolist()
+        starts = [0]
+        for c in counts:
+            starts.append(starts[-1] + c)
+        # Local arrays follow partition_indices; build_halo_maps indexes local atoms
+        # in ascending-ID order. Both must agree for the send lists to be right.
+        r = self.global_rank
+        assert torch.equal(
+            order[starts[r] : starts[r + 1]], info.partition_indices
+        ), "partition_indices is not in ascending global-ID order"
+        m = max(counts)
+        rows = torch.cat(
+            [
+                torch.arange(q * m, q * m + c, device=order.device)
+                for q, c in enumerate(counts)
+            ]
+        )
+        return counts, m, order, rows
 
     def snapshot_reference_positions(self) -> None:
         """Latch the current local positions as the drift reference (the positions the
@@ -313,6 +329,13 @@ class SimState:
             flag.zero_()
             return
         vel = info.atom_velocities.detach()
+        prev = self._prev_velocities
+        if all(
+            t.is_cuda and t.dtype == torch.float32 and t.is_contiguous()
+            for t in (cur, ref, vel, prev)
+        ):
+            write_drift_flag(cur, ref, vel, prev, flag, threshold, dt)
+            return
         disp = (cur - ref).norm(dim=1)
         reach = disp + dt * (
             vel.norm(dim=1) + (vel - self._prev_velocities).norm(dim=1)

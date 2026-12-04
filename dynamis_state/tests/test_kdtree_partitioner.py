@@ -414,7 +414,8 @@ class TestEdgeIndexHalo:
         assert info.edge_index_halo.shape[1] > 0
 
     def test_halo_graph_has_more_edges(self):
-        """Halo graph (cutoff+buffer) should have >= edges than cutoff graph."""
+        """Halo graph (cutoff+buffer, local targets) should have >= edges than the
+        cutoff graph restricted to local targets."""
         device = torch.device("cuda")
         state = _make_global_state(100, device)
         cfg = _make_sim_config(3.0, device)
@@ -423,7 +424,8 @@ class TestEdgeIndexHalo:
         p = KDTreePartitioner()
         # Mode 3: get cutoff graph
         info = p.partition(state, env, cfg)
-        E_cutoff = info.edge_index.shape[1]
+        pid = info.partition_id.to(device)
+        E_cutoff = int((pid[info.edge_index[1]] == 0).sum())
 
         # build_halo_maps: get cutoff+buffer graph
         p.build_halo_maps(info, state, env, cfg)

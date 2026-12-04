@@ -1,4 +1,5 @@
 #include "dynamis_state/dist_graph_ops.hpp"
+#include "dynamis_state/drift.hpp"
 #include "dynamis_state/dynamis_state.hpp"
 #include "dynamis_state/partitioner.hpp"
 #include "dynamis_state/physics.hpp"
@@ -289,4 +290,10 @@ PYBIND11_MODULE(dynamis_state_impl, m)
           "interior_mask, recv_atom_global). step 7.",
           py::arg("edges"), py::arg("pid_outer"), py::arg("my_outer_atoms"), py::arg("my_rank"),
           py::arg("world_size"), py::arg("N"));
+
+    m.def("write_drift_flag", &dynamis_state::write_drift_flag,
+          "Drift-watchdog word in one kernel: flag = any(reach >= threshold) | "
+          "any(disp > threshold) << 1; prev_vel <- vel.",
+          py::arg("cur"), py::arg("ref"), py::arg("vel"), py::arg("prev_vel"), py::arg("flag"),
+          py::arg("threshold"), py::arg("dt"));
 }

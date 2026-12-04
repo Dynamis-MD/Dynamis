@@ -57,8 +57,9 @@ struct PartitionMessagePassingInfo {
     // --- Cached graphs (returned for downstream NNP model use) ---
     torch::Tensor edge_index; // [2, E] graph at cutoff radius (from auto-weighted
                               // partition). Undefined if not built.
-    torch::Tensor edge_index_halo; // [2, E'] graph at cutoff + ghost_buffer radius (from
-                                   // build_halo_maps). Undefined if not built.
+    torch::Tensor edge_index_halo; // [2, E'] edges at cutoff + ghost_buffer whose target is a
+                                   // local atom, global ids (from build_halo_maps).
+                                   // Undefined if not built.
 
     torch::Tensor atom_counts; // [world_size] atom counts for each rank, needed
                                // for trajectory writing

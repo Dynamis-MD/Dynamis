@@ -10,6 +10,7 @@
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <cmath>
+#include <cstring>
 #include <tuple>
 
 static constexpr int BLOCK_SIZE = 256;
@@ -34,6 +35,120 @@ __device__ __forceinline__ bool is_neighbor(float d2, float radius_sq, float tau
     return d2 <= radius_sq && d2 > 1e-8f && d2 <= tau;
 }
 
+// ===== Stage 0: cell geometry and source bounds on device (no host round trip) =====
+
+// Position of the PBC image (dx, dy, dz) of a wrapped atom. Shared by the bounds pass (A1)
+// and the image write (A2) so both see bitwise the same coordinates.
+__device__ __forceinline__ void pbc_image_pos(const float* __restrict__ cell,
+                                              float px, float py, float pz,
+                                              int dx, int dy, int dz,
+                                              float& ox, float& oy, float& oz)
+{
+    // cell is row-major: new_pos = pos + cell^T @ [dx, dy, dz]
+    float shift_x = (float)dx * cell[0] + (float)dy * cell[3] + (float)dz * cell[6];
+    float shift_y = (float)dx * cell[1] + (float)dy * cell[4] + (float)dz * cell[7];
+    float shift_z = (float)dx * cell[2] + (float)dy * cell[5] + (float)dz * cell[8];
+    ox = px + shift_x;
+    oy = py + shift_y;
+    oz = pz + shift_z;
+}
+
+// Order-preserving float <-> uint32 map, so min/max reduce with integer atomics exactly.
+__device__ __forceinline__ unsigned int float_to_ordered(float f)
+{
+    unsigned int u = __float_as_uint(f);
+    return (u & 0x80000000u) ? ~u : (u | 0x80000000u);
+}
+__device__ __forceinline__ float ordered_to_float(unsigned int u)
+{
+    return __uint_as_float((u & 0x80000000u) ? (u & 0x7fffffffu) : ~u);
+}
+
+// Layout of the int32 scratch shared by the geometry, A1 and finalize kernels. One D2H
+// copy of words [0, 8) gives the host everything it needs to size Stage A and B.
+//   [0, 2)  uint64 total image count            [2, 5)  float grid_min (after finalize)
+//   [5, 8)  float grid_max (after finalize)      [8, 11) uint32 ordered min (A1 atomics)
+//   [11,14) uint32 ordered max (A1 atomics)
+static constexpr int SCRATCH_WORDS = 14;
+
+// Cell geometry, one thread. Explicit round-to-nearest ops (no FMA contraction) keep the
+// results independent of how the compiler contracts. Also initialises the A1 reduction scratch.
+__global__ void cell_geometry_kernel(
+    const float* __restrict__ cell,   // [3, 3] row-major
+    const bool* __restrict__ pbc,     // [3]
+    float radius,
+    float* __restrict__ geom,         // [12]: cell_inv [9] row-major, cutoff_frac [3]
+    int* __restrict__ rep,            // [3]
+    unsigned int* __restrict__ scratch)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    const float* a0 = cell;
+    const float* a1 = cell + 3;
+    const float* a2 = cell + 6;
+    auto cross = [](const float* u, const float* v, float* w) {
+        w[0] = __fsub_rn(__fmul_rn(u[1], v[2]), __fmul_rn(u[2], v[1]));
+        w[1] = __fsub_rn(__fmul_rn(u[2], v[0]), __fmul_rn(u[0], v[2]));
+        w[2] = __fsub_rn(__fmul_rn(u[0], v[1]), __fmul_rn(u[1], v[0]));
+    };
+    auto dot = [](const float* u, const float* v) {
+        return __fadd_rn(__fadd_rn(__fmul_rn(u[0], v[0]), __fmul_rn(u[1], v[1])),
+                         __fmul_rn(u[2], v[2]));
+    };
+    float c12[3], c20[3], c01[3];
+    cross(a1, a2, c12);
+    cross(a2, a0, c20);
+    cross(a0, a1, c01);
+    float vol = dot(a0, c12);
+    float abs_vol = fabsf(vol);
+    float d_face[3] = {
+        __fdiv_rn(abs_vol, __fsqrt_rn(dot(c12, c12))),
+        __fdiv_rn(abs_vol, __fsqrt_rn(dot(c20, c20))),
+        __fdiv_rn(abs_vol, __fsqrt_rn(dot(c01, c01))),
+    };
+    for (int d = 0; d < 3; d++) {
+        if (pbc[d]) {
+            float f = __fdiv_rn(radius, d_face[d]);
+            rep[d] = (int)ceilf(f);
+            geom[9 + d] = f;
+        } else {
+            rep[d] = 0;
+            geom[9 + d] = 0.0f;
+        }
+    }
+    // inv(A) = adj(A) / det(A), as cofactor products times 1/vol
+    float inv_vol = __fdiv_rn(1.0f, vol);
+    auto cof = [&](float p, float q, float r, float t) {
+        return __fmul_rn(__fsub_rn(__fmul_rn(p, q), __fmul_rn(r, t)), inv_vol);
+    };
+    geom[0] = cof(a1[1], a2[2], a1[2], a2[1]);
+    geom[1] = cof(a0[2], a2[1], a0[1], a2[2]);
+    geom[2] = cof(a0[1], a1[2], a0[2], a1[1]);
+    geom[3] = cof(a1[2], a2[0], a1[0], a2[2]);
+    geom[4] = cof(a0[0], a2[2], a0[2], a2[0]);
+    geom[5] = cof(a0[2], a1[0], a0[0], a1[2]);
+    geom[6] = cof(a1[0], a2[1], a1[1], a2[0]);
+    geom[7] = cof(a0[1], a2[0], a0[0], a2[1]);
+    geom[8] = cof(a0[0], a1[1], a0[1], a1[0]);
+
+    scratch[0] = 0u;
+    scratch[1] = 0u;
+    for (int d = 0; d < 3; d++) {
+        scratch[8 + d] = 0xffffffffu;  // ordered +max -> min identity
+        scratch[11 + d] = 0u;          // ordered -max -> max identity
+    }
+}
+
+// Grid bounds from the A1 reduction, padded by 0.01 so every image falls inside the grid.
+__global__ void finalize_bounds_kernel(unsigned int* __restrict__ scratch)
+{
+    if (threadIdx.x != 0 || blockIdx.x != 0) return;
+    float* f = reinterpret_cast<float*>(scratch);
+    for (int d = 0; d < 3; d++) {
+        f[2 + d] = __fsub_rn(ordered_to_float(scratch[8 + d]), 0.01f);
+        f[5 + d] = __fadd_rn(ordered_to_float(scratch[11 + d]), 0.01f);
+    }
+}
+
 // ===== Stage A: Selective PBC Tiling =====
 
 // Kernel A1: Count how many PBC images each atom needs
@@ -43,11 +158,17 @@ __global__ void count_pbc_images_kernel(
     const float* __restrict__ cutoff_frac, // [3] cutoff in fractional units
     const bool* __restrict__ pbc,        // [3]
     const int* __restrict__ rep,         // [3] replication counts per direction
+    const float* __restrict__ cell,      // [3, 3] row-major
     int N,
-    int* __restrict__ image_counts       // [N] output
+    int* __restrict__ image_counts,      // [N] output
+    unsigned int* __restrict__ scratch   // total count and ordered min/max of all images
 ) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= N) return;
+    const bool active = idx < N;
+    unsigned int lo[3] = {0xffffffffu, 0xffffffffu, 0xffffffffu};
+    unsigned int hi[3] = {0u, 0u, 0u};
+    int count = 0;
+    if (active) {
 
     float px = pos[idx * 3 + 0];
     float py = pos[idx * 3 + 1];
@@ -64,7 +185,6 @@ __global__ void count_pbc_images_kernel(
     bool pbc_d[3] = {pbc[0], pbc[1], pbc[2]};
     int rep_d[3] = {rep[0], rep[1], rep[2]};
 
-    int count = 0;
     for (int dx = -rep_d[0]; dx <= rep_d[0]; dx++) {
         for (int dy = -rep_d[1]; dy <= rep_d[1]; dy++) {
             for (int dz = -rep_d[2]; dz <= rep_d[2]; dz++) {
@@ -81,11 +201,38 @@ __global__ void count_pbc_images_kernel(
                     }
                     // dd[d] == 0 → always true for this direction
                 }
-                if (needed) count++;
+                if (needed) {
+                    count++;
+                    float o[3];
+                    pbc_image_pos(cell, px, py, pz, dx, dy, dz, o[0], o[1], o[2]);
+                    for (int d = 0; d < 3; d++) {
+                        unsigned int u = float_to_ordered(o[d]);
+                        lo[d] = min(lo[d], u);
+                        hi[d] = max(hi[d], u);
+                    }
+                }
             }
         }
     }
     image_counts[idx] = count;
+    }  // active
+
+    // Warp-reduce, then one atomic per warp and value.
+    unsigned long long total = (unsigned long long)count;
+    for (int off = 16; off > 0; off >>= 1) {
+        total += __shfl_xor_sync(0xffffffffu, total, off);
+        for (int d = 0; d < 3; d++) {
+            lo[d] = min(lo[d], __shfl_xor_sync(0xffffffffu, lo[d], off));
+            hi[d] = max(hi[d], __shfl_xor_sync(0xffffffffu, hi[d], off));
+        }
+    }
+    if ((threadIdx.x & 31) == 0 && total > 0) {
+        atomicAdd(reinterpret_cast<unsigned long long*>(scratch), total);
+        for (int d = 0; d < 3; d++) {
+            atomicMin(scratch + 8 + d, lo[d]);
+            atomicMax(scratch + 11 + d, hi[d]);
+        }
+    }
 }
 
 // Kernel A2: Write PBC image positions, original indices, and cell shifts
@@ -141,13 +288,8 @@ __global__ void write_pbc_images_kernel(
                     // new_pos = pos + cell^T @ [dx, dy, dz]
                     // cell is row-major: cell[row][col] = cell[row*3+col]
                     // cell^T @ v = sum_row v[row] * cell[row, :]
-                    float shift_x = (float)dx * cell[0] + (float)dy * cell[3] + (float)dz * cell[6];
-                    float shift_y = (float)dx * cell[1] + (float)dy * cell[4] + (float)dz * cell[7];
-                    float shift_z = (float)dx * cell[2] + (float)dy * cell[5] + (float)dz * cell[8];
-
-                    source_pos[out * 3 + 0] = px + shift_x;
-                    source_pos[out * 3 + 1] = py + shift_y;
-                    source_pos[out * 3 + 2] = pz + shift_z;
+                    pbc_image_pos(cell, px, py, pz, dx, dy, dz, source_pos[out * 3 + 0],
+                                  source_pos[out * 3 + 1], source_pos[out * 3 + 2]);
 
                     source_orig_idx[out] = (int64_t)idx;
 
@@ -778,117 +920,61 @@ radius_graph_pbc_cuda_impl_ex(
     auto opts_int = at::TensorOptions().dtype(at::kInt).device(pos.device());
     auto opts_long = at::TensorOptions().dtype(at::kLong).device(pos.device());
 
-    // ===== Compute cell geometry on CPU for small tensors =====
-    auto cell_cpu = cell.to(at::kCPU).to(at::kFloat);
-    auto pbc_cpu = pbc.to(at::kCPU).to(at::kBool);
-    auto cell_acc = cell_cpu.accessor<float, 2>();
-    auto pbc_acc = pbc_cpu.accessor<bool, 1>();
-
-    // cell vectors: a0 = cell[0,:], a1 = cell[1,:], a2 = cell[2,:]
-    // Cross products for inter-plane distances
-    float a0[3] = {cell_acc[0][0], cell_acc[0][1], cell_acc[0][2]};
-    float a1[3] = {cell_acc[1][0], cell_acc[1][1], cell_acc[1][2]};
-    float a2[3] = {cell_acc[2][0], cell_acc[2][1], cell_acc[2][2]};
-
-    // cross(a1, a2)
-    float c12[3] = {
-        a1[1]*a2[2] - a1[2]*a2[1],
-        a1[2]*a2[0] - a1[0]*a2[2],
-        a1[0]*a2[1] - a1[1]*a2[0]
-    };
-    float vol = a0[0]*c12[0] + a0[1]*c12[1] + a0[2]*c12[2];
-    float abs_vol = std::abs(vol);
-
-    // cross(a2, a0)
-    float c20[3] = {
-        a2[1]*a0[2] - a2[2]*a0[1],
-        a2[2]*a0[0] - a2[0]*a0[2],
-        a2[0]*a0[1] - a2[1]*a0[0]
-    };
-    // cross(a0, a1)
-    float c01[3] = {
-        a0[1]*a1[2] - a0[2]*a1[1],
-        a0[2]*a1[0] - a0[0]*a1[2],
-        a0[0]*a1[1] - a0[1]*a1[0]
-    };
-
-    // Inter-plane distances: d_face[d] = |vol| / |cross_d|
-    float norm_c12 = std::sqrt(c12[0]*c12[0] + c12[1]*c12[1] + c12[2]*c12[2]);
-    float norm_c20 = std::sqrt(c20[0]*c20[0] + c20[1]*c20[1] + c20[2]*c20[2]);
-    float norm_c01 = std::sqrt(c01[0]*c01[0] + c01[1]*c01[1] + c01[2]*c01[2]);
-
-    float d_face[3] = {
-        abs_vol / norm_c12,
-        abs_vol / norm_c20,
-        abs_vol / norm_c01
-    };
-
-    // Replication counts and cutoff fractions
-    int rep_h[3];
-    float cutoff_frac_h[3];
-    for (int d = 0; d < 3; d++) {
-        if (pbc_acc[d]) {
-            rep_h[d] = (int)std::ceil(radius / d_face[d]);
-            cutoff_frac_h[d] = radius / d_face[d];
-        } else {
-            rep_h[d] = 0;
-            cutoff_frac_h[d] = 0.0f;
-        }
-    }
-
-    // Compute cell_inv = inverse(cell) on CPU
-    // Using the formula: inv(A) = adj(A) / det(A)
-    // adj(A) is the transpose of the cofactor matrix
-    float inv_vol = 1.0f / vol;
-    float cell_inv_h[9];
-    // Cofactor matrix transposed / det
-    cell_inv_h[0] = (a1[1]*a2[2] - a1[2]*a2[1]) * inv_vol;
-    cell_inv_h[1] = (a0[2]*a2[1] - a0[1]*a2[2]) * inv_vol;
-    cell_inv_h[2] = (a0[1]*a1[2] - a0[2]*a1[1]) * inv_vol;
-    cell_inv_h[3] = (a1[2]*a2[0] - a1[0]*a2[2]) * inv_vol;
-    cell_inv_h[4] = (a0[0]*a2[2] - a0[2]*a2[0]) * inv_vol;
-    cell_inv_h[5] = (a0[2]*a1[0] - a0[0]*a1[2]) * inv_vol;
-    cell_inv_h[6] = (a1[0]*a2[1] - a1[1]*a2[0]) * inv_vol;
-    cell_inv_h[7] = (a0[1]*a2[0] - a0[0]*a2[1]) * inv_vol;
-    cell_inv_h[8] = (a0[0]*a1[1] - a0[1]*a1[0]) * inv_vol;
-
-    // Upload small arrays to GPU
-    auto cell_inv_gpu = at::from_blob(cell_inv_h, {9}, at::kFloat).to(pos.device());
-    auto cutoff_frac_gpu = at::from_blob(cutoff_frac_h, {3}, at::kFloat).to(pos.device());
+    // ===== Cell geometry on device (no host round trip for the cell) =====
+    auto geom = at::empty({12}, opts_float);         // cell_inv [9] | cutoff_frac [3]
+    auto rep_gpu = at::empty({3}, opts_int);
+    auto scratch = at::empty({SCRATCH_WORDS}, opts_int);
+    auto scratch_u = reinterpret_cast<unsigned int*>(scratch.data_ptr<int>());
     auto pbc_gpu = pbc.to(pos.device()).to(at::kBool);
-    int rep_h_arr[3] = {rep_h[0], rep_h[1], rep_h[2]};
-    auto rep_gpu = at::from_blob(rep_h_arr, {3}, at::kInt).to(pos.device());
+    cell_geometry_kernel<<<1, 1, 0, stream>>>(
+        cell.data_ptr<float>(), pbc_gpu.data_ptr<bool>(), radius,
+        geom.data_ptr<float>(), rep_gpu.data_ptr<int>(), scratch_u);
+    auto cell_inv_gpu = geom.narrow(0, 0, 9);
+    auto cutoff_frac_gpu = geom.narrow(0, 9, 3);
 
     // ===== Wrap positions to [0, L) =====
     // Positions may be centered around 0 (e.g. [-L/2, L/2]) or otherwise outside [0, L).
     // Compute fractional coords, floor, and wrap positions so the selective PBC
     // tiling logic (which assumes s ∈ [0, 1)) works correctly.
     // frac = pos @ cell_inv^T  (ATen matmul on GPU)
-    auto cell_inv_mat = at::from_blob(cell_inv_h, {3, 3}, at::kFloat).to(pos.device());
+    auto cell_inv_mat = cell_inv_gpu.view({3, 3});
     auto frac_coords = at::mm(pos, cell_inv_mat);  // [N, 3]
     auto frac_floor = at::floor(frac_coords);        // [N, 3] — integer cell offsets
     // pos_wrapped = pos - frac_floor @ cell  (move all atoms into [0, L))
-    auto pos_wrapped = pos - at::mm(frac_floor, cell);  // [N, 3]
+    auto pos_wrapped = (pos - at::mm(frac_floor, cell)).contiguous();  // [N, 3]
 
     // ===== Stage A: Selective PBC Tiling =====
     int grid_size_A = (N + BLOCK_SIZE - 1) / BLOCK_SIZE;
 
-    // A1: Count images per atom (using wrapped positions)
+    // A1: Count images per atom, and reduce the total and the bounding box of all images
+    // (the cell-list grid bounds) in the same pass, so one D2H copy sizes Stages A and B.
     auto image_counts = at::empty({N}, opts_int);
     count_pbc_images_kernel<<<grid_size_A, BLOCK_SIZE, 0, stream>>>(
-        pos_wrapped.contiguous().data_ptr<float>(),
+        pos_wrapped.data_ptr<float>(),
         cell_inv_gpu.data_ptr<float>(),
         cutoff_frac_gpu.data_ptr<float>(),
         pbc_gpu.data_ptr<bool>(),
         rep_gpu.data_ptr<int>(),
+        cell.data_ptr<float>(),
         N,
-        image_counts.data_ptr<int>()
+        image_counts.data_ptr<int>(),
+        scratch_u
     );
+    finalize_bounds_kernel<<<1, 1, 0, stream>>>(scratch_u);
 
     // Prefix sum → image_offsets
     auto image_counts_long = image_counts.to(at::kLong);
     auto image_offsets = at::cumsum(image_counts_long, 0) - image_counts_long;
-    int64_t total_sources = (image_offsets[N-1] + image_counts_long[N-1]).item<int64_t>();
+
+    // The one host sync of Stages A-B: total image count + grid bounds.
+    auto scratch_cpu = scratch.narrow(0, 0, 8).to(at::kCPU);
+    const int32_t* sw = scratch_cpu.data_ptr<int32_t>();
+    int64_t total_sources;
+    std::memcpy(&total_sources, sw, sizeof(int64_t));
+    float grid_min_h[3], grid_max_h[3];
+    std::memcpy(grid_min_h, sw + 2, sizeof(grid_min_h));
+    std::memcpy(grid_max_h, sw + 5, sizeof(grid_max_h));
+    auto grid_min_t = scratch.narrow(0, 2, 3).view(at::kFloat);  // device copy, same values
 
     // Handle case where total_sources == 0 (shouldn't happen since (0,0,0) is always included)
     if (total_sources == 0) {
@@ -909,7 +995,7 @@ radius_graph_pbc_cuda_impl_ex(
     auto source_cell_shift = at::empty({total_sources, 3}, opts_float);
 
     write_pbc_images_kernel<<<grid_size_A, BLOCK_SIZE, 0, stream>>>(
-        pos_wrapped.contiguous().data_ptr<float>(),
+        pos_wrapped.data_ptr<float>(),
         cell.data_ptr<float>(),
         cell_inv_gpu.data_ptr<float>(),
         cutoff_frac_gpu.data_ptr<float>(),
@@ -931,29 +1017,8 @@ radius_graph_pbc_cuda_impl_ex(
     float grid_resolution = radius / 1.99f;
     float grid_res_inv = 1.0f / grid_resolution;
 
-    // Compute grid bounds from source positions (on GPU via ATen)
-    auto source_pos_flat = source_pos_t.view({-1, 3});
-    auto grid_min_t = std::get<0>(source_pos_flat.min(0)); // [3]
-    auto grid_max_t = std::get<0>(source_pos_flat.max(0)); // [3]
-
-    // Also consider target positions (wrapped) in the grid bounds
-    auto target_min_t = std::get<0>(pos_wrapped.min(0));
-    auto target_max_t = std::get<0>(pos_wrapped.max(0));
-    grid_min_t = at::minimum(grid_min_t, target_min_t);
-    grid_max_t = at::maximum(grid_max_t, target_max_t);
-
-    // Add small epsilon buffer to ensure all positions fit in grid
-    grid_min_t = grid_min_t - 0.01f;
-    grid_max_t = grid_max_t + 0.01f;
-
-    auto grid_min_cpu = grid_min_t.to(at::kCPU);
-    auto grid_max_cpu = grid_max_t.to(at::kCPU);
-    float grid_min_x = grid_min_cpu[0].item<float>();
-    float grid_min_y = grid_min_cpu[1].item<float>();
-    float grid_min_z = grid_min_cpu[2].item<float>();
-    float grid_max_x = grid_max_cpu[0].item<float>();
-    float grid_max_y = grid_max_cpu[1].item<float>();
-    float grid_max_z = grid_max_cpu[2].item<float>();
+    float grid_min_x = grid_min_h[0], grid_min_y = grid_min_h[1], grid_min_z = grid_min_h[2];
+    float grid_max_x = grid_max_h[0], grid_max_y = grid_max_h[1], grid_max_z = grid_max_h[2];
 
     int grid_nx = std::max(1, (int)std::ceil((grid_max_x - grid_min_x) * grid_res_inv));
     int grid_ny = std::max(1, (int)std::ceil((grid_max_y - grid_min_y) * grid_res_inv));
