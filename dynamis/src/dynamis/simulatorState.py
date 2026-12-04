@@ -8,6 +8,7 @@ from dynamis_state import (
     SimpleSpatialPartitioner,
     KDTreePartitioner,
 )
+from dynamis_state.dynamis_state_impl import write_drift_flag
 import torch
 import torch.distributed as dist
 from typing import Union, Literal, Optional
@@ -328,6 +329,13 @@ class SimState:
             flag.zero_()
             return
         vel = info.atom_velocities.detach()
+        prev = self._prev_velocities
+        if all(
+            t.is_cuda and t.dtype == torch.float32 and t.is_contiguous()
+            for t in (cur, ref, vel, prev)
+        ):
+            write_drift_flag(cur, ref, vel, prev, flag, threshold, dt)
+            return
         disp = (cur - ref).norm(dim=1)
         reach = disp + dt * (
             vel.norm(dim=1) + (vel - self._prev_velocities).norm(dim=1)

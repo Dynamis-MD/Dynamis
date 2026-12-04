@@ -120,6 +120,7 @@ python_add_library(dynamis_state_impl
     src/csrc/partition/sfc.cpp
     src/csrc/partition/sfc_kernels.cu
     src/csrc/build_halo_maps.cpp
+    src/csrc/drift_kernels.cu
     src/csrc/graph/radius_graph.cpp
     src/csrc/graph/radius_graph_kernels.cu
     src/csrc/graph/dist_graph_ops.cpp
