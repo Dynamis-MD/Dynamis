@@ -1425,8 +1425,12 @@ class UMAModel(DynamisModel):
                     # several ranks: graph segments between the halo pushes, the pushes eager (their host-side state,
                     # e.g. GPUDirectExchanger's generation counter, stays live; a whole-call capture would freeze it).
                     # Drivers must call release_graphs() before destroy_process_group() (captured NCCL collectives).
+                    # A replay-safe exchanger (device-side push state, GPUDirectExchanger default) is captured
+                    # inside one whole-call graph instead (DYNAMIS_UMA_PIECEWISE=1 forces the segments).
                     multi_rank = distributed_state.dist_env.world_size > 1
-                    self._graphed = graphed_uma_call(self, pad=self.graph_edge_pad, piecewise=multi_rank)
+                    piecewise = multi_rank and (_os.environ.get("DYNAMIS_UMA_PIECEWISE") == "1"
+                                                or not getattr(self.exchanger, "replay_safe", False))
+                    self._graphed = graphed_uma_call(self, pad=self.graph_edge_pad, piecewise=piecewise)
                 self._graphed.prepadded = skin_cap if use_skin else None
                 out = self._graphed(data)   # graph-owned outputs: the products below are fresh tensors
                 energy = out["energy"] * _EV_PER_A_TO_AMU_A_PER_FS2
