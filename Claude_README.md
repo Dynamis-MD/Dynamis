@@ -1,0 +1,329 @@
+# Claude_README: multi-GPU fused UMA-s halo exchange series
+
+Review notes for an AI code reviewer (and for humans who want the details). This file covers three PRs, which are
+meant to be read together:
+
+| PR | Branch | What | Depends on |
+|---|---|---|---|
+| A | `pr/halo-push-row-kernels` | vectorised warp-per-row halo push kernels | main |
+| B | `pr/uma-multirank-skin` | UMA: skin neighbour list on several ranks, fewer per-call pushes | main |
+| C | `pr/halo-push-device-sync` | device-side push synchronisation; the whole UMA call in one CUDA graph | A and B |
+
+Every change keeps the previous behaviour behind a runtime switch, so A/B runs need no rebuild:
+
+| Switch | Effect |
+|---|---|
+| `DYNAMIS_PUSH_KERNEL=legacy` | PR A off (element-wise push kernels) |
+| `DYNAMIS_UMA_OPT=` (empty) | PR B's push trims off |
+| `skin=0` | PR B's skin list off (`UMAModel(skin=...)`, dist_bench `--skin`) |
+| `DYNAMIS_PUSH_SYNC=host` | PR C off (host generation counter, piecewise graphs) |
+| `DYNAMIS_UMA_PIECEWISE=1` | PR C's push, but still piecewise graphs |
+
+## Context and measurements
+
+All measurements were taken on a GB200 node (4 GPUs, NVLink 5, CUDA Fabric handles active) with fused UMA-s
+(`uma-s-1p2`, fused edge op, CUDA graph of the call), periodic CH4 boxes of 2k and 16k atoms, and the sfc_morton
+edge-weighted partition. The driver is `benchmarks/uma_fused/dist_bench.py` (PR #176). Times are ms per force call,
+median.
+
+| W=4 | main | + B | + A | + C | W=1 (skin 0.5) |
+|---|---|---|---|---|---|
+| 16k | 22.94 | 18.00 | 17.10 | **16.56** | 46.3 |
+| 2k | 10.27 | 6.01 | 5.84 | **5.33** | 8.16 |
+
+Each step was A/B-tested on the same node in the same batch. Steps from different batches are accurate to ±0.2 ms.
+
+The profiles behind each PR (16k, W=4):
+
+- **main:** most of the GPU idle time in a call came from the eager per-call neighbour-list rebuild: radius graph,
+  ghost-target filter (`nonzero`, a host sync), `pad_edges`, topology re-pack, i.e. hundreds of small launches with
+  syncs in between. The call was 11 CUDA-graph segments with eager halo pushes between them. → PR B
+- **Push kernels:** about 1.1 ms/call at ~85-90 GB/s, about 10% of NVLink 5. → PR A
+- **Per push:** ~60 µs of host work (Python + C++ launch path + stream memops), and graph segment boundaries. → PR C
+- **After all three:** the GPU is ~91% busy. What remains above the ideal W=1/4 time is kernel time, not
+  communication:
+
+  | Kernel group | Excess over ideal |
+  |---|---|
+  | NL compaction / tile re-pack | 0.9 ms |
+  | Fused edge op | 0.8 ms |
+  | aten fill/add/index | 0.7 ms |
+  | triton | 0.65 ms |
+  | Push (kernels + waits) | ~0.45 ms |
+  | NCCL `balance_channels` | 0.24 ms |
+
+---
+
+## PR A: vectorised push kernels
+
+**File:** `dynamis_model/src/csrc/exchange/ipc_exchange_kernels.cu`. Microbenchmark: `benchmarks/comm/bench_push.py`.
+
+**Old kernels** (`gather_and_push_kernel`, `gather_ghost_grad_and_push_kernel`, still present) use one thread per
+float. Per element they do an int64 `/` and `%`, a `binary_search_segment` over the peer offsets, a `PushTarget`
+load, and a 4 B remote store.
+
+**New kernels** (`gather_and_push_rows_kernel`, `gather_ghost_grad_and_push_rows_kernel`) use one warp per row in a
+grid-stride loop:
+
+- the peer and both row addresses are computed once per row;
+- `copy_row_warp` copies the row with 16 B `float4` loads and stores (4 loads in flight per lane) when `F % 4 == 0`
+  and both row pointers are 16 B aligned, otherwise with scalar loads and stores;
+- the kernel ends with the same `__threadfence_system()`.
+
+The launchers select the new kernels when `F >= 32` (`use_row_kernels`), so small widths (positions F=3, types F=1)
+keep the old kernels. The grid is capped at 16 blocks per SM of 8 rows each (`row_kernel_blocks`).
+
+**What to check:**
+- Destination arithmetic: it must be identical to the old kernels, `(remote_offset + row - send_start) * F` and
+  `(remote_offset + g - recv_offsets[peer]) * F`.
+- The alignment test covers both pointers.
+- `copy_row_warp` is a template over the load type: `__ldg`, or `__ldcg` for rows that a peer wrote (PR C uses that).
+
+**Evidence:**
+
+| Measurement | Result |
+|---|---|
+| Forward push kernel (W=4 16k F=1152) | 147 → 23.6 µs (~520 GB/s) |
+| Back-to-back forward / backward push | 198 → 100 µs / 204 → 102 µs |
+| UMA 16k / 2k | 18.04 → 17.10 ms / 6.06 → 5.84 ms (same-node A/B, 2 runs) |
+| Exchanger tests | 536 pass (`test_gpu_direct_exchanger`, `test_ipc_exchange`, `test_ipc_exchanger`, `test_push_buffer`) |
+| Forces vs legacy | rel 4e-9 (existing `index_add_` atomics order); energies bitwise equal |
+
+---
+
+## PR B: UMA, skin neighbour list on several ranks, push trims
+
+**Files:** `dynamis_model/src/dynamis_model/nnp/uma.py`, `.../nnp/uma_fused/dynamis_fused.py`. One-GPU check:
+`benchmarks/comm/check_skin_ghost.py`.
+
+### Skin (Verlet) list with ghosts
+
+`SkinNeighborList` previously ran only for W=1 (`num_local == num_atoms`).
+
+- **Arguments:** `__call__(..., n_rows, n_tgt, token)`.
+  - `n_rows` is the number of real rows (owned + real ghosts, which is a prefix of `PaddedGPUDirectExchanger`'s
+    layout).
+  - `n_tgt` is `num_local`. `_build` keeps only candidate edges with target < `n_tgt`, and padding self-loops go
+    only on owned rows.
+  - `token = (_halo_epoch, _buffers_epoch, num_atoms, num_local)` forces a rebuild when the halo changes.
+    `_halo_epoch` is new: `initialize_buffers` bumps it on every repartition or halo rebuild, including padded ones
+    that keep all shapes.
+- **Displacement test:** covers all real rows, ghosts included. Positions are never wrapped in Dynamis, so ghost
+  displacement is well defined between halo rebuilds.
+- **`fast_call(..., token)` on several ranks:**
+  - the prep graph (measure displacement, compact candidates into the padded list, re-pack tiles) is followed by
+    one host sync of 3 scalars;
+  - then `gp.agree(not ok)` runs, so every rank takes the same branch. This matters because the call graph contains
+    NCCL all_reduces and halo pushes, and a rank that replays while another falls back would hang. The old eager
+    path also did one `agree` per call;
+  - then the whole-call graph is replayed.
+- **Correctness argument:** the skin is inside the halo. A neighbour within cutoff+skin of an owned atom that is not
+  in the halo can only matter after it moves inside the cutoff, and the existing drift watchdog (threshold = halo
+  skin / 2) rebuilds the halo before that. That rebuild changes the token, which rebuilds the candidates. In short,
+  the halo validity argument is unchanged.
+
+### A: no push after the last layer
+
+`DistributedESCNMDBackbone` pushed after every layer. After the last one the ghost rows are never read:
+`MaskedHeadWrapper` uses `node_embedding[:num_local]`, and the final norm is per row. Dropping that push removes one
+forward and one backward push per call, and two graph segments (11 → 9).
+
+### B: per-call pushes
+
+- **Atom types** are pushed once per halo (cached on `_halo_epoch`). The decision is collective, so the pushes stay
+  paired across ranks.
+- **Ghost forces** go back to their owners with one `exchanger.feature_push_backward(forces)`. This is exactly the
+  backward of a push. Before, the code did a dummy push plus `dummy_full.backward(forces)` (autograd engine, extra
+  tensors).
+
+### What to check in PR B
+
+- **Indentation-only hunk:** most of the `uma.py` diff is the re-indentation of the slow path under
+  `if fast_out is None:`. The logic of that block is unchanged except `prefiltered and not use_skin`, because the
+  skin list is already filtered.
+- **`use_skin` condition:** it no longer requires `real_rows is None and num_local == num_atoms`.
+- **Collective-only token:** the token must contain only collective state. Every rank attempts the fast path at the
+  same calls; then `agree` decides.
+
+### Evidence
+
+- **`check_skin_ghost.py` (1 GPU, 2k and 16k):** builds a synthetic owned + ghost + pad layout from a real box,
+  random-walks 60 steps, and changes the halo midway. At every step the skin list equals the exact radius graph on the
+  same rows: same (source, target, cell offset) set, grouped by target, padding only on owned rows. Only pairs at
+  |d − cutoff| < 1e-4 Å may differ (fp rounding); 2 such pairs at 16k.
+- **UMA W=4 forces, skin vs no skin:** rel ~1.7e-4. This equals the W=4-vs-W=1 floor of 1.8e-4: the model's forces
+  are summation-order sensitive at that level (total energy ~1.6e7 eV).
+- **A+B alone:** rel 5e-9, energy bitwise equal.
+- **`dist_bench --recapture-test`** (edge-capacity overflow, halo rebuild, repartition) and **`--perturb`** (skin
+  rebuilds): OK, no hang, forces within the same floor.
+
+---
+
+## PR C: device-side push synchronisation, whole-call CUDA graph
+
+**Files:**
+- `dynamis_model/include/dynamis_model/exchanger.hpp`
+- `src/csrc/exchange/ipc_exchange_kernels.cu` (section "Device-sync push path")
+- `src/csrc/exchange/ipc_exchanger.cpp` (`fill_dev_meta`)
+- `src/csrc/exchanger.cu` (`refresh_dev_meta`, `feature_push_forward_dev`, `feature_push_backward_dev`, routing)
+- `src/dynamis_model_bindings.cpp`
+- `src/dynamis_model/comm/exchanger.py` (`replay_safe`, the Padded device path)
+- `nnp/uma.py` (one hunk: graph-mode selection)
+
+Multi-GPU check: `benchmarks/comm/check_push_graph.py`.
+
+### Why the pushes could not be captured
+
+The generation `g = ++call_counter_` lives on the host and is baked as an immediate into `cuStreamWriteValue32`
+(own counter) and `cuStreamWaitValue32` (every peer's counter ≥ g). The slot (`next_slot()`), `num_local`,
+`total_send`, `total_recv`, the index and target tensors, and `PaddedGPUDirectExchanger`'s padding (host slicing)
+are host state too. A capture freezes all of that. Hence `PiecewiseGraph`: a graph break at every push.
+
+### Design
+
+Same protocol and same memory layout (two slots, sync words `[0]` generation and `[1 + (g & 1)]` drift flag).
+Only where the state lives changes.
+
+**`DevPushMeta`** (in `exchanger.hpp`):
+- One device struct per `FeatureExchanger`. It is `cudaMalloc`ed on first use and never freed or moved until the
+  destructor, so its address is stable.
+- It holds the own `x` / grad buffer bases and slot strides, `send_idx`, `send_off`, `recv_off`, fwd/bwd
+  `PushTarget`s, the own counter, `peer_words` (= the existing `sync_word_ptrs_`), the watchdog flag pointers,
+  `num_local`, `total_send`, `total_recv`, W and rank.
+- **`refresh_dev_meta()`** fills it (`IPCExchanger::fill_dev_meta` provides the backend fields) and uploads it with
+  `cudaMemcpyAsync` on the current stream, then a stream synchronize (setup path only).
+  - It runs at the end of `complete_setup` and on `set_watchdog_flags` / `clear_watchdog_flags`.
+  - It `TORCH_CHECK`s that the stream is not capturing.
+
+**Forward** (`feature_push_forward_dev(local, n_out)`):
+1. `out = empty(n_out, F)`; `out[:num_local] = local`.
+2. **`dev_push_fwd`:** slot = (own counter + 1) & 1, read on device. It gathers from `local` directly, so the old
+   copy-in to the IPC buffer is gone. Same row/vector scheme as PR A, then `__threadfence_system()`.
+3. **`dev_sync`**, one block:
+   - thread 0: g = own + 1; writes the drift flag to word `1 + (g & 1)`; `__threadfence_system()`;
+     `st.release.sys` own[0] = g;
+   - thread r (one per peer, in parallel): spins on `ld.acquire.sys(peer_words[r]) - g >= 0` (signed, wrap-safe)
+     with `__nanosleep(32)`;
+   - then the watchdog OR over all ranks' word `1 + (g & 1)` into `wd_global`. Same semantics as
+     `watchdog_or_kernel`.
+4. **`dev_gather_ghosts`:** rows `[num_local, n_out)`. Ghost j < `total_recv` comes from slot g & 1 (`__ldcg`); the
+   rest are copies of `local` row 0 (Padded's padding).
+
+**Backward** (`feature_push_backward_dev(grad)`, grad has ≥ `num_local + total_recv` rows):
+1. **`dev_push_bwd`** pushes the ghost rows.
+2. `grad_in = grad[:num_local].clone()`.
+3. **`dev_sync`**.
+4. **`dev_index_add`:** `grad_in[send_idx[i]] += slot row i`, with `float4` `atomicAdd` on sm_90+ and scalar
+   otherwise.
+
+**Routing:**
+- `feature_push_forward` / `feature_push_backward` (the existing entry points) take the device path whenever
+  `replay_safe()` (`dev_sync_ && dev_meta_ready_`) holds.
+- `DYNAMIS_PUSH_SYNC=host` sets `dev_sync_ = false` and gives the old code path unchanged.
+- The legacy single-slot `setup_ipc` path keeps host sync.
+- `PaddedGPUDirectExchanger` calls the `_dev` methods with `n_out = n_full`, so it does no host slicing.
+- `drift_flags.capture()` (device-to-host copy + event) is skipped while capturing; the eager position push carries it
+  every call.
+
+**Host bookkeeping:**
+- `note_device_push()` increments the host `call_counter_` per device push. It is used only for `push_count()` and
+  the existing `counter_reset_threshold` re-allocation. That re-allocation re-creates every rank's sync words at the
+  same setup, so the device counters restart from 0 together.
+- The device comparison is wrap-safe anyway.
+
+**UMA:**
+- When `exchanger.replay_safe`, `graphed_uma_call(piecewise=False)` captures the whole call as one graph: forward,
+  autograd backward, pushes, and the `balance_channels` NCCL all_reduces.
+- The graph bakes only the `DevPushMeta` address, F, and `n_out`. It therefore survives halo rebuilds that keep
+  `num_local` and `n_full`, because the Padded `generation` is unchanged and so is the graph key, as before. It also
+  survives transport-buffer re-allocation, since the pointers live in `DevPushMeta`.
+
+### Invariants to review
+
+1. **Write-after-read on the slots.**
+   - Ghost data of generation g is read after my wait for g.
+   - A peer writes generation g+2 into the same slot only after its own wait for g+1, which needs my publication of
+     g+1. My publication of g+1 comes after my gather/index_add of g in stream order. Same argument as the host
+     path.
+   - The forward and backward slots are different buffers (x vs grad), and both are indexed by the same generation
+     parity.
+2. **Visibility of the push data before the signal.** The push kernel's remote stores must be visible at the peer
+   before my release store of g in the next kernel. The design relies on kernel completion plus the push kernel's
+   trailing `__threadfence_system()`, exactly as the host path relies on it before `cuStreamWriteValue32`.
+3. **Every rank issues the same sequence of pushes.**
+   - The generation is per rank and implicitly matched by count, as before.
+   - Graph replays bump it on device. Eager calls (position push, force pull, type push on a halo change) use the same
+     kernels, so mixed graph/eager sequences stay consistent.
+   - `check_push_graph.py` interleaves extra eager pushes between replays to test this.
+4. **Setup must not happen during a capture.** `refresh_dev_meta` checks this. Setup always runs eagerly
+   (`initialize_buffers` from `Simulator`), and flag wiring happens at the first push after setup, which is the eager
+   position push.
+
+### Known differences and limitations
+
+- **Spinning:** the wait spins in one block, while `cuStreamWaitValue32` uses no SM. Inside a whole-call graph
+  nothing runs concurrently, so the cost is small. There is no timeout if a peer dies (same as before).
+- **Wait set:** still all W−1 peers, now in parallel. Not done: neighbour-only waits, or senders signalling into
+  the receiver's local memory for an O(1) local poll. This matters only at large W (NVL72). At W=4 a wait is about
+  3.5 µs per peer.
+- **Atomics order:** `dev_index_add` adds in a different order from `torch.index_add_`. UMA forces vs the host path
+  differ by rel 4e-5 to 1.4e-4 (below the model's own order floor of 1.8e-4); energies are bitwise equal. It could be
+  made deterministic with an owner-side gather.
+- **CE path:** the `cudaMemcpyAsync` path (`ce_threshold_bytes > 0`) is not used by the device path.
+
+### Evidence
+
+- **`check_push_graph.py`** (W=4 16k F=128, W=4 2k F=1152, W=2 16k):
+  - REF = a host-path exchanger (`DYNAMIS_PUSH_SYNC=host` at construction); DEV = a Padded device-path exchanger on
+    the same halo. Features are integer-valued floats (global id + per-call/per-column offsets), so every result is
+    exact;
+  - eager DEV forward/backward equal REF;
+  - one CUDA graph [forward push → `x*2+1` → backward push] is captured once and replayed 50 times with new inputs
+    (extra eager DEV pushes interleaved): every replay is **bitwise equal** to REF;
+  - then both exchangers are re-set up on another partition and back, and the same graph is replayed again: bitwise
+    equal.
+  - **Gap:** both alternative partitions had other row counts, so "a new halo with the same `n_full` through the same
+    graph" is covered only end to end by the UMA `--recapture-test` below.
+  - Timing of one forward + backward: graph 46 µs, device path eager 125 µs, host path eager 215 µs.
+- **Exchanger tests:** the 536 tests pass in both modes (the default device path and `DYNAMIS_PUSH_SYNC=host`).
+- **UMA** (same node, same batch):
+
+  | | host sync | device push, piecewise | device push, whole graph |
+  |---|---|---|---|
+  | 16k | 17.10 ms | 16.78 ms | 16.56 ms |
+  | 2k | 5.72 ms | — | 5.33 ms |
+
+  `--recapture-test` and `--perturb`: OK; energies equal the host path bitwise, forces within the floor above.
+
+---
+
+## Reproduce
+
+Build the extensions (dynamis_model changed: C++/CUDA). Data: any periodic `.xyz` with a `Lattice=` header; we used
+the CH4 mixed boxes `ch4_2k_mixed.xyz` and `ch4_16k_mixed.xyz` (ask Huanyi). Set `export DYNAMIS_DATA_DIR=<dir>`.
+
+```bash
+# PR A / C: push microbenchmark (latency with all ranks aligned, back-to-back time, host cost, backward, kernel split)
+torchrun --standalone --nproc_per_node=4 benchmarks/comm/bench_push.py --system ch4_16k_mixed
+DYNAMIS_PUSH_SYNC=host DYNAMIS_PUSH_KERNEL=legacy torchrun ... benchmarks/comm/bench_push.py ...   # main behaviour
+
+# PR B: skin list with ghosts vs exact radius graph (1 GPU)
+python benchmarks/comm/check_skin_ghost.py --system ch4_16k_mixed
+
+# PR C: pushes inside a CUDA graph == host path (bitwise), across replays and re-setups
+torchrun --standalone --nproc_per_node=4 benchmarks/comm/check_push_graph.py --system ch4_16k_mixed --F 128
+
+# exchanger unit tests, both sync modes
+pytest -q dynamis_model/tests/test_gpu_direct_exchanger.py dynamis_model/tests/test_ipc_exchange.py \
+          dynamis_model/tests/test_ipc_exchanger.py dynamis_model/tests/test_push_buffer.py
+DYNAMIS_PUSH_SYNC=host pytest -q ...
+
+# end to end (needs benchmarks/uma_fused from PR #176)
+DB="benchmarks/uma_fused/dist_bench.py --data-dir $DYNAMIS_DATA_DIR --fused --graph --exchanger default \
+    --skin 0.5 --system ch4_16k_mixed --iters 40"
+torchrun --standalone --nproc_per_node=4 $DB --dump new.npz
+DYNAMIS_PUSH_SYNC=host torchrun --standalone --nproc_per_node=4 $DB --dump host.npz
+python benchmarks/uma_fused/dist_bench.py --compare new.npz host.npz
+torchrun --standalone --nproc_per_node=4 $DB --iters 5 --recapture-test      # overflow / halo rebuild / repartition
+torchrun --standalone --nproc_per_node=4 $DB --kprof --kprof-top 400         # per-kernel times
+```

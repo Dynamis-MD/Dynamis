@@ -7,6 +7,9 @@
 #include "dynamis_model/exchanger.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <algorithm>
 
 namespace dynamis_model
 {
@@ -125,6 +128,117 @@ __global__ void gather_ghost_grad_and_push_kernel(
     __threadfence_system();
 }
 
+// ---------------------------------------------------------------------------
+// Row kernels (default for feature_dim >= 32): one warp per row (atom).
+// The legacy kernels above spend per ELEMENT an int64 div + mod, a binary search over the peer
+// offsets and a PushTarget load, and store 4 B per thread: ~90 GB/s on GB200 NVLink5 at F = 1152
+// (bench_push.py). Here the peer lookup and the row addresses are computed once per row, and the
+// row is copied with 16 B loads / stores (scalar fallback for a misaligned row or F % 4 != 0). Same
+// data movement, bitwise identical results. DYNAMIS_PUSH_KERNEL=legacy selects the element kernels
+// (A/B comparisons).
+// ---------------------------------------------------------------------------
+template<bool kCG = false>
+__device__ __forceinline__ float4 ld4(const float4 *p)
+{
+    return kCG ? __ldcg(p) : __ldg(p);
+}
+template<bool kCG = false>
+__device__ __forceinline__ float ld1(const float *p)
+{
+    return kCG ? __ldcg(p) : __ldg(p);
+}
+
+template<bool kCG = false>
+__device__ __forceinline__ void copy_row_warp(const float *__restrict__ src,
+                                              float *__restrict__ dst, int64_t F, int lane)
+{
+    if ((F & 3) == 0 &&
+        ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15) == 0) {
+        const float4 *__restrict__ s4 = reinterpret_cast<const float4 *>(src);
+        float4 *__restrict__ d4 = reinterpret_cast<float4 *>(dst);
+        const int64_t n4 = F >> 2;
+        int64_t j = lane;
+        // 4 loads in flight per lane before the (remote) stores
+        for (; j + 96 < n4; j += 128) {
+            float4 a = ld4<kCG>(s4 + j), b = ld4<kCG>(s4 + j + 32), c = ld4<kCG>(s4 + j + 64),
+                   d = ld4<kCG>(s4 + j + 96);
+            d4[j] = a;
+            d4[j + 32] = b;
+            d4[j + 64] = c;
+            d4[j + 96] = d;
+        }
+        for (; j < n4; j += 32)
+            d4[j] = ld4<kCG>(s4 + j);
+    } else {
+        for (int64_t j = lane; j < F; j += 32)
+            dst[j] = ld1<kCG>(src + j);
+    }
+}
+
+__global__ void gather_and_push_rows_kernel(const float *__restrict__ x,
+                                            const int64_t *__restrict__ send_offsets,
+                                            const int64_t *__restrict__ send_indices,
+                                            const PushTarget *__restrict__ targets,
+                                            int64_t total_send, int64_t feature_dim,
+                                            int64_t world_size, int64_t slot)
+{
+    const int lane = threadIdx.x & 31;
+    const int64_t nwarps = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+    for (int64_t row = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+         row < total_send; row += nwarps) {
+        const int64_t peer = binary_search_segment(send_offsets, world_size, row); // warp-uniform
+        const PushTarget &tgt = targets[peer];
+        const float *src = x + send_indices[row] * feature_dim;
+        float *dst = tgt.remote_ptr + slot * tgt.slot_stride +
+                (tgt.remote_offset + (row - tgt.send_start)) * feature_dim;
+        copy_row_warp(src, dst, feature_dim, lane);
+    }
+    __threadfence_system();
+}
+
+__global__ void gather_ghost_grad_and_push_rows_kernel(const float *__restrict__ grad,
+                                                       const int64_t *__restrict__ recv_offsets,
+                                                       const PushTarget *__restrict__ targets,
+                                                       int64_t num_local, int64_t total_recv,
+                                                       int64_t feature_dim, int64_t world_size,
+                                                       int64_t slot)
+{
+    const int lane = threadIdx.x & 31;
+    const int64_t nwarps = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
+    for (int64_t g = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+         g < total_recv; g += nwarps) {
+        const int64_t peer = binary_search_segment(recv_offsets, world_size, g); // warp-uniform
+        const PushTarget &tgt = targets[peer];
+        const float *src = grad + (num_local + g) * feature_dim;
+        float *dst = tgt.remote_ptr + slot * tgt.slot_stride +
+                (tgt.remote_offset + (g - recv_offsets[peer])) * feature_dim;
+        copy_row_warp(src, dst, feature_dim, lane);
+    }
+    __threadfence_system();
+}
+
+static bool use_row_kernels(int64_t feature_dim)
+{
+    static const bool legacy = [] {
+        const char *v = std::getenv("DYNAMIS_PUSH_KERNEL");
+        return v != nullptr && std::strcmp(v, "legacy") == 0;
+    }();
+    return !legacy && feature_dim >= 32;
+}
+
+static int row_kernel_blocks(int64_t rows)
+{
+    // 8 warps (rows) per block, at most ~16 blocks per SM worth of rows in flight (grid-stride
+    // beyond that)
+    static const int max_blocks = [] {
+        int dev = 0, sms = 132;
+        cudaGetDevice(&dev);
+        cudaDeviceGetAttribute(&sms, cudaDevAttrMultiProcessorCount, dev);
+        return sms * 16;
+    }();
+    return static_cast<int>(std::max<int64_t>(1, std::min<int64_t>((rows + 7) / 8, max_blocks)));
+}
+
 // Gather-to-staging kernel: gather from scattered send_local_indices into
 // a contiguous local buffer. Writes are coalesced (sequential output).
 // Used as stage 1 of the CE path.
@@ -163,6 +277,15 @@ void launch_gather_and_push(
     if (total_send == 0)
         return;
 
+    if (use_row_kernels(feature_dim)) {
+        gather_and_push_rows_kernel<<<row_kernel_blocks(total_send), 256, 0, stream>>>(
+                x_buffer.data_ptr<float>(), send_offsets.data_ptr<int64_t>(),
+                send_local_indices.data_ptr<int64_t>(),
+                reinterpret_cast<const PushTarget *>(fwd_targets.data_ptr()), total_send,
+                feature_dim, world_size, slot);
+        return;
+    }
+
     int64_t total_elements = total_send * feature_dim;
     int threads = 256;
     int blocks = std::min(static_cast<int64_t>((total_elements + threads - 1) / threads),
@@ -192,6 +315,14 @@ void launch_gather_ghost_grad_and_push(
 {
     if (total_recv == 0)
         return;
+
+    if (use_row_kernels(feature_dim)) {
+        gather_ghost_grad_and_push_rows_kernel<<<row_kernel_blocks(total_recv), 256, 0, stream>>>(
+                grad.data_ptr<float>(), recv_offsets.data_ptr<int64_t>(),
+                reinterpret_cast<const PushTarget *>(bwd_targets.data_ptr()), num_local, total_recv,
+                feature_dim, world_size, slot);
+        return;
+    }
 
     int64_t total_elements = total_recv * feature_dim;
     int threads = 256;
