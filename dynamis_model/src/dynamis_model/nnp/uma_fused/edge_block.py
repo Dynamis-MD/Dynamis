@@ -45,6 +45,12 @@ CAP_HEADROOM = float(os.environ.get("DYNAMIS_UMA_CAP_HEADROOM", "1.15"))
 # several ranks with the padded halo: multi-GPU MD regrows the padded ghost capacity, ~+10 %)
 CAP_N_HEADROOM = float(os.environ.get("DYNAMIS_UMA_CAP_N_HEADROOM", str(CAP_HEADROOM)))
 _CAP = {}                  # device -> shared capacity state (topology + per-edge buffer sizes)
+# shrink: at a whole-call re-capture (GraphedPredict, e.g. after a repartition) the capacity is re-allocated to fit
+# when the edge capacity exceeds the fitted one (E * CAP_HEADROOM) by more than this factor. Several fused kernels
+# (S2 GEMMs, dh GEMM, Wigner pack) work on all capacity rows, so a capacity that only grows keeps a rank that was
+# given fewer edges at its historical maximum. A re-allocation re-compiles the CuTe kernels for the new shape
+# (seconds), hence the slack. 0 = never shrink.
+CAP_SHRINK = float(os.environ.get("DYNAMIS_UMA_CAP_SHRINK", "1.05"))
 
 # one CUDA-graph memory pool shared by all blocks' graphs above this many packed edges (large systems: per-block pools
 # would hold L copies of the transients). DYNAMIS_UMA_SHARED_POOL: auto (default) | 1 always | 0 never
@@ -105,11 +111,14 @@ class FusedEdgeBlock:
 
 
 # ------------------------------------------------------------------------------------------------ capacity topology
-def _cap_topology(dev, edge_index, N, n_headroom=None):
+def _cap_topology(dev, edge_index, N, n_headroom=None, shrink=False):
+    """shrink: also re-allocate when the edge capacity is oversized by > CAP_SHRINK (callers that re-capture anyway)"""
     from dynamis_model.nnp.uma_fused.gpu_pack import GPUTopology, pack_node_tiles_gpu
     E = edge_index.shape[1]
     cs = _CAP.get(dev)
-    if cs is None or E > cs["E_cap"] or N > cs["N_cap"]:
+    oversized = (shrink and cs is not None and CAP_SHRINK > 0
+                 and (int(E * CAP_HEADROOM) + 1) * CAP_SHRINK < cs["E_cap"])
+    if cs is None or E > cs["E_cap"] or N > cs["N_cap"] or oversized:
         E_cap = int(E * CAP_HEADROOM) + 1
         if n_headroom is None:
             n_headroom = cs["n_headroom"] if cs is not None else CAP_N_HEADROOM
@@ -120,7 +129,7 @@ def _cap_topology(dev, edge_index, N, n_headroom=None):
         tile_cap = int(T * CAP_HEADROOM) + 1
         cs = dict(E_cap=E_cap, N_cap=N_cap, n_headroom=n_headroom, gen=(cs["gen"] + 1 if cs else 0),
                   topo=GPUTopology(tile_cap, N_cap, dev), ei=None, ver=None, ep=None, pending=None, upd=0,
-                  geo=None)
+                  geo=None, shrinks=(cs.get("shrinks", 0) if cs else 0) + int(oversized))
         _CAP[dev] = cs
     ep = _TOPO_EPOCH[0]
     same = (cs["ei"] is edge_index and cs["ver"] == edge_index._version) or (ep is not None and cs["ep"] == ep)

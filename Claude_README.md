@@ -1,13 +1,14 @@
 # Claude_README: multi-GPU fused UMA-s halo exchange series
 
-Review notes for an AI code reviewer (and for humans who want the details). This file covers three PRs, which are
-meant to be read together:
+Review notes for an AI code reviewer (and for humans who want the details). This file covers PRs A–C, which are
+meant to be read together, and PR D (padded-capacity re-fit, at the end), which builds on PR B:
 
 | PR | Branch | What | Depends on |
 |---|---|---|---|
 | A | `pr/halo-push-row-kernels` | vectorised warp-per-row halo push kernels | main |
 | B | `pr/uma-multirank-skin` | UMA: skin neighbour list on several ranks, fewer per-call pushes | main |
 | C | `pr/halo-push-device-sync` | device-side push synchronisation; the whole UMA call in one CUDA graph | A and B |
+| D | `pr/uma-ecap-refit` | re-fit padded edge capacities at a repartition; re-capture warm-up OOM | B |
 
 Every change keeps the previous behaviour behind a runtime switch, so A/B runs need no rebuild:
 
@@ -326,4 +327,100 @@ DYNAMIS_PUSH_SYNC=host torchrun --standalone --nproc_per_node=4 $DB --dump host.
 python benchmarks/uma_fused/dist_bench.py --compare new.npz host.npz
 torchrun --standalone --nproc_per_node=4 $DB --iters 5 --recapture-test      # overflow / halo rebuild / repartition
 torchrun --standalone --nproc_per_node=4 $DB --kprof --kprof-top 400         # per-kernel times
+```
+
+---
+
+## PR D: re-fit padded edge capacities at a repartition (+ re-capture warm-up OOM)
+
+Branch `pr/uma-ecap-refit`, on top of PR B. Files: `nnp/uma_fused/{dynamis_fused.py, edge_block.py,
+graphed_predict.py}`.
+
+### Problem
+
+The fused path pads every edge list to a fixed capacity so the captured CUDA graphs keep their shapes. The padding
+edges are self-loops beyond the cutoff: they contribute exactly zero, but every kernel still computes them. Three
+capacities only ever grew:
+
+| Capacity | Where | Headroom when (re)sized |
+|---|---|---|
+| `SkinNeighborList.E_cap` | skin list output, the whole-call graph's edge buffers | `pad` (1 %) |
+| `GraphedPredict.E_cap` | same, non-skin path | `pad` (1 %) |
+| `edge_block._CAP[dev]["E_cap"]` (+ tile / node capacities) | fused-op topology; S2 GEMMs, dh GEMM and Wigner pack run over all capacity rows | `CAP_HEADROOM` (15 %) |
+
+`SkinNeighborList` is created once per model, so after a repartition that gives a rank fewer edges the rank keeps
+computing up to its historical maximum. Measured with speed-aware load balancing (a prototype that moves ~10 % of
+the atoms off a slow GPU; not part of this PR): the slow rank lost 11 % of its atoms but its padded edges rose to
+13 %, so its busy time fell by only 3–5 % instead of ~10 %. In a plain MD run with periodic repartitions the
+per-rank edge count drifts by well under 1 %, so the waste there is small; it matters whenever partitions change
+size (load balancing, density changes, a repartition after a bad initial partition).
+
+### Change
+
+All three re-fit **only when the caller re-captures anyway**, so no re-capture is added:
+
+- `SkinNeighborList.__call__`: `resized` = the row count of `pos` (N) or the owned count `n_tgt` changed. Both are in
+  `GraphedUMACall._make_key` and in the skin token, so the whole-call graph re-captures and `fast_call` is skipped on
+  that call. Then `E_cap = int(E * max(pad, ECAP_REFIT_PAD)) + 1` if that is smaller; `self.prep = None`. A halo
+  rebuild that changes only `n_rows` (ghosts inside the padded ghost block) does not re-fit (it would not re-capture).
+- `GraphedPredict.__call__` (non-skin): re-fit when the atom count N changed (`N != self._last_N`), then the key is
+  recomputed with the new `E_cap`.
+- `edge_block._cap_topology(..., shrink=True)`: re-allocate when `(int(E * CAP_HEADROOM) + 1) * CAP_SHRINK <
+  E_cap`. Called with `shrink=True` only from `GraphedPredict._recapture` (`_update_topology(shrink=True)`); the
+  per-call path passes `shrink=False`. A re-allocation bumps `gen`, which invalidates the per-block graphs, the skin
+  prep graph and the geometry cache. Grow at E > cap, shrink at E < cap / (1.15 * 1.05): hysteresis, no flapping.
+- Re-fit headroom `ECAP_REFIT_PAD = 1.03` (vs the 1 % grow pad): right after a repartition the edge count still
+  drifts, and a 1 % headroom would add grow re-captures.
+
+`_recapture` warm-up OOM (64k atoms per GPU): a re-capture that needs a warm-up (capacity re-allocation, i.e. the
+shrink above, or a growth) ran the warm-up outside the graph pool while the old whole-call graph still held its pool
+(~94 GB of transients at 64k atoms per GPU): the next partition a few % larger OOMed. For large systems
+(`E > edge_block._SHARED_POOL_MIN_EP`) the old graph is now dropped and the capture goes into a fresh pool. The old
+pool is never captured into again, so its use count reaching zero cannot trip the allocator assert that the comment
+above it describes; `empty_cache()` returns its blocks. Nothing else holds `self.pool` (`PiecewiseGraph` keeps its own
+reference, which dies with the old graph; the skin prep graph and per-block graphs use other pools).
+
+### Switches (all `1` by default; `0` restores the previous behaviour exactly)
+
+| Switch | Effect |
+|---|---|
+| `DYNAMIS_UMA_ECAP_REFIT=0` | skin and non-skin `E_cap` only grow |
+| `DYNAMIS_UMA_ECAP_REFIT_PAD=1.03` | headroom of a re-fit |
+| `DYNAMIS_UMA_CAP_SHRINK=0` | fused-op capacity only grows (default `1.05`: shrink when oversized by > 5 %) |
+| `DYNAMIS_UMA_RECAPTURE_FRESH_POOL=0` | keep the old graph's pool through the warm-up |
+
+### What to check
+
+- No path shrinks a capacity without a re-capture of every graph that baked the old size in (whole-call graph, skin
+  prep graph, per-block fused graphs).
+- Several ranks: a shrink is rank-local, so after an agreed re-capture one rank may warm up while another does not.
+  Both paths run two predicts' worth of collectives (warm-up + capture, or capture + `g.replay()`), so they stay
+  paired, but only while `warmup_recapture == 1`. That was true before; this PR makes rank-local re-allocations
+  routine at repartitions.
+- Each fused-op shrink compiles new CuTe kernels (seconds; the other ranks wait at the next collective). The kernel
+  caches in `k2_cute.py` / `k0r_cute.py` are keyed by shape and never evicted; the 5 % hysteresis keeps the number of
+  distinct shapes small.
+- A repartition that keeps both N and the owned count unchanged (padded exchanger) does not re-capture and so does
+  not re-fit: harmless, just not covered.
+
+### Evidence (GB200, W=4, CH4 16k)
+
+- `check_skin_ghost.py --system ch4_16k_mixed --steps 60` (1 GPU, a repartition at step 30): `grows 1, shrinks 1`,
+  E_cap 138291 → 135340 for E 131398 (3 %), no missing / extra / bad pairs.
+- `test_uma_fused_skin_pack.py`: pass.
+- `dist_bench --recapture-test` (overflow / halo rebuild / repartition): OK.
+- 16k timing and energies / forces vs all switches at 0: identical energies, forces rel 4e-9 (no repartition in this benchmark, so the same capacities), 17.96 vs 17.98 ms per call.
+- With the speed-balance prototype on a GPU that is ~6 % slow (power capped): 32k atoms per GPU 110.9 → 107.9 ms per
+  step, 64k 216.4 → 209.9 ms; without this PR the same prototype gave no gain at 64k.
+
+```bash
+python benchmarks/comm/check_skin_ghost.py --system ch4_16k_mixed --steps 60
+pytest -q dynamis_model/tests/test_uma_fused_skin_pack.py
+DB="benchmarks/uma_fused/dist_bench.py --data-dir $DYNAMIS_DATA_DIR --fused --graph --exchanger default --skin 0.5 \
+    --system ch4_16k_mixed"
+torchrun --standalone --nproc_per_node=4 $DB --iters 5 --recapture-test
+torchrun --standalone --nproc_per_node=4 $DB --iters 40 --perturb 0.05 --dump new.pt
+DYNAMIS_UMA_ECAP_REFIT=0 DYNAMIS_UMA_CAP_SHRINK=0 DYNAMIS_UMA_RECAPTURE_FRESH_POOL=0 \
+    torchrun --standalone --nproc_per_node=4 $DB --iters 40 --perturb 0.05 --dump old.pt
+python benchmarks/uma_fused/dist_bench.py --compare old.pt new.pt
 ```

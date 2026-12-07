@@ -8,16 +8,29 @@ graph per segment between the halo pushes, the pushes run eagerly in between (``
 
 Edges are padded to a capacity E_cap = pad * E (pad_edges), so the key (N, E_cap, tensor keys / dtypes) does not
 change with the neighbour list: a new list is re-packed in place and the same graph replayed; re-capture only when
-E > E_cap or the atom count changes. The first call after a key change runs the ungraphed path as warm-up (its
+E > E_cap or the atom count changes. Between re-captures the capacity only grows; when the atom count changes (a
+repartition: re-capture anyway) it is re-fitted to the current E and may shrink (ECAP_REFIT). The first call after a key change runs the ungraphed path as warm-up (its
 result is returned) and captures; later calls replay.
 Requirements: single system (len(natoms) == 1), merge_mole fixed composition (checked by fairchem at capture only),
 everything inside the model capturable (no host syncs) — true for uma-s + fused op in cap mode with an epoch set.
 """
+import os
 import time
 
 import torch
 
 from fairchem.core.units.mlip_unit.predict import _prepare_inference_gradients
+
+# Padded edge capacities (here, SkinNeighborList, the fused op's edge_block._CAP) are re-fitted to the current edge
+# count when the caller re-captures anyway (new atom count: a repartition), so a rank that was given fewer edges
+# does not keep computing up to its historical maximum (padding edges are real work in every kernel). The re-fit
+# keeps ECAP_REFIT_PAD headroom (> the 1 % grow pad: fewer grow re-captures right after a repartition).
+# DYNAMIS_UMA_ECAP_REFIT=0: capacities only grow (old behaviour).
+ECAP_REFIT = os.environ.get("DYNAMIS_UMA_ECAP_REFIT", "1") != "0"
+ECAP_REFIT_PAD = float(os.environ.get("DYNAMIS_UMA_ECAP_REFIT_PAD", "1.03"))
+# Large systems: drop the old whole-call graph and capture into a fresh pool before a re-capture's warm-up (the warm-up
+# runs outside the pool, so the old pool, ~94 GB at 64k atoms, would sit idle beside it -> OOM). 0: old behaviour.
+RECAPTURE_FRESH_POOL = os.environ.get("DYNAMIS_UMA_RECAPTURE_FRESH_POOL", "1") != "0"
 
 
 _TOKEN = [0]
@@ -157,14 +170,15 @@ def _with_edges(data, edges):
     return d
 
 
-def _update_topology(edge_index, N):
+def _update_topology(edge_index, N, shrink=False):
     """Rebuild the fused op's GPU topology (all devices) from edge_index NOW, regardless of the epoch cache (the padded
-    list is not what the caller's epoch refers to). Returns True if a capacity re-allocation happened."""
+    list is not what the caller's epoch refers to). Returns True if a capacity re-allocation happened.
+    shrink (at a re-capture only): an oversized capacity is re-allocated to fit (edge_block.CAP_SHRINK)."""
     from dynamis_model.nnp.uma_fused import edge_block
     gens = {d: c["gen"] for d, c in edge_block._CAP.items()}
     for d, cs in list(edge_block._CAP.items()):
         cs["ep"], cs["ei"] = object(), None     # force the rebuild
-        cs = edge_block._cap_topology(d, edge_index, N)
+        cs = edge_block._cap_topology(d, edge_index, N, shrink=shrink)
         # immediate capacity check (one host sync per new neighbour list, ~0.3-0.5 ms at 2k W=2): the op's lazy check
         # would raise OverflowError one call LATER, after a replay on an overflowed tile list (fatal in MD).
         # On overflow: re-allocate now (fresh tile-count measurement) -> the caller re-captures.
@@ -184,7 +198,7 @@ def _epoch():
 
 class GraphedPredict:
     """pad: edge headroom (E_cap = pad * E). Re-capture when E > E_cap (the capacity then grows with the same
-    headroom) or the atom count changes. Subclasses define ``_body`` (the captured predict). piecewise: capture a
+    headroom) or the atom count changes (the capacity is then re-fitted, ECAP_REFIT). Subclasses define ``_body`` (the captured predict). piecewise: capture a
     PiecewiseGraph (graph breaks at the halo pushes) instead of one CUDA graph."""
 
     def __init__(self, pred, pad, agree=None, warmup_first=2, warmup_recapture=1, piecewise=False):
@@ -249,6 +263,12 @@ class GraphedPredict:
         elif self.E_cap is None or E > self.E_cap:
             self.E_cap = int(E * self.pad) + 1
         key = self._make_key(data, self.E_cap, N)
+        E_refit = int(E * max(self.pad, ECAP_REFIT_PAD)) + 1
+        if (ECAP_REFIT and pre is None and self._last_N is not None and N != self._last_N
+                and E_refit < self.E_cap):
+            # new atom count (a repartition: re-capture anyway): re-fit the padded capacity, so it can also shrink
+            self.E_cap = E_refit
+            key = self._make_key(data, self.E_cap, N)
         if ep is None or ep != self._pad_ep or key != self.key or self.graph is None or N != self._last_N:
             edges = self._edges(data, N, pre)
             self._pad_ep = ep
@@ -335,7 +355,8 @@ class GraphedPredict:
         # keep the old graph alive until the new capture has begun: destroying the last graph of a private pool
         # makes the pool's use_count 0 and capture_begin(pool=...) then fails an allocator assert (torch.cuda.graph
         # hides that with its empty_cache()). The old graph's freed blocks are reused by the new capture (same pool,
-        # the old graph is never replayed again); its static outputs are dropped first.
+        # the old graph is never replayed again); its static outputs are dropped first. Exception: a warm-up re-capture
+        # of a large system switches to a fresh pool first (RECAPTURE_FRESH_POOL, below).
         old_graph, self.graph, self.out = self.graph, None, None
         static = self._prep(data)
         self.inputs = {k: v for k, v in static if torch.is_tensor(v)}
@@ -352,7 +373,7 @@ class GraphedPredict:
         if self.ncapture > 0 and not realloc:
             # no warm-up: update the fused op's GPU topology eagerly (outside the graph, same as the warm-up would);
             # a capacity re-allocation (new buffers / K2 compile) still needs the warm-up
-            if not _update_topology(static.edge_index, static.pos.shape[0]):
+            if not _update_topology(static.edge_index, static.pos.shape[0], shrink=True):
                 T.append(time.perf_counter())
                 try:
                     g, out, t_inst = self._capture(static)
@@ -365,8 +386,17 @@ class GraphedPredict:
                     res = {k: v.clone() for k, v in out.items()}
         if res is None:
             if edge_block._CAP:
-                _update_topology(static.edge_index, static.pos.shape[0])
+                _update_topology(static.edge_index, static.pos.shape[0], shrink=True)
             nw = self.warmup_first if self.ncapture == 0 else self.warmup_recapture
+            if (RECAPTURE_FRESH_POOL and old_graph is not None
+                    and static.edge_index.shape[1] > edge_block._SHARED_POOL_MIN_EP):
+                # the warm-up runs outside the graph pool, so the old graph's pool (the whole-call transients,
+                # ~94 GB at 64k atoms) would sit idle beside it: a slightly larger partition then OOMs. Drop the old
+                # graph and capture into a fresh pool (the old one is never captured into again, so its use_count
+                # reaching 0 is harmless; empty_cache returns its blocks).
+                old_graph = None
+                self.pool = torch.cuda.graph_pool_handle()
+                torch.cuda.empty_cache()
             # warm-up outside capture: dynamo/inductor (re)compile, fused-op topology update + lazy capacity check
             res = self._warmup(static, nw)
             torch.cuda.synchronize()

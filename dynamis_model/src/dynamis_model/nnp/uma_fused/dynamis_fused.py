@@ -207,8 +207,9 @@ class SkinNeighborList:
     kept), so the per-call work has fixed shapes: `fast_call` replays it as a small CUDA graph ("prep graph": measure +
     compaction straight into the whole-call graph's static edge buffers + fused-op tile re-pack + one pinned D2H of
     the flags), then ONE sync, then the whole-call graph replay. Any rebuild / overflow -> the eager path.
-    Returns (edge_index [2, E_cap], cell_offsets [E_cap, 3], E_cap, E); E_cap grows (pad * E) only when E > E_cap
-    (-> the caller's graph re-captures)."""
+    Returns (edge_index [2, E_cap], cell_offsets [E_cap, 3], E_cap, E); E_cap grows (pad * E) when E > E_cap
+    (-> the caller's graph re-captures) and is re-fitted (may shrink; graphed_predict.ECAP_REFIT) when the row count
+    of pos or the target count changes (a repartition: the caller re-captures anyway)."""
 
     EC_HEADROOM = 1.10
 
@@ -219,6 +220,7 @@ class SkinNeighborList:
         self.N = self.n_rows = self.n_tgt = None   # rows of pos / candidate rows / target (padding) rows
         self.token = None                          # caller's halo token of the current candidates
         self.E_cap = None
+        self.E = None                              # edges inside the cutoff at the last call (diagnostics)
         self.Ec_cap = 0
         self.prep = None
         self.types0 = None
@@ -286,8 +288,11 @@ class SkinNeighborList:
         nr = pos.shape[0] if n_rows is None else int(n_rows)
         nt = nr if n_tgt is None else int(n_tgt)
         with torch.no_grad():
-            if (self.cand is None or pos.shape[0] != self.N or (nr, nt) != (self.n_rows, self.n_tgt)
-                    or token != self.token):
+            # new row count / owned count (a repartition): the caller's graph re-captures anyway (its key holds both).
+            # Not n_rows alone: a halo rebuild that fits the padded ghost block changes only the real rows (no
+            # re-capture unless E_cap changes)
+            resized = self.cand is None or pos.shape[0] != self.N or nt != self.n_tgt
+            if resized or (nr, nt) != (self.n_rows, self.n_tgt) or token != self.token:
                 self.n_rows, self.n_tgt, self.token = nr, nt, token
                 self._build(pos, cell, pbc)
             f, keep, off = self._measure_dev(pos, cell)
@@ -297,10 +302,19 @@ class SkinNeighborList:
                 f, keep, off = self._measure_dev(pos, cell)
                 h = f.tolist()
             E = int(h[1])
+            from dynamis_model.nnp.uma_fused.graphed_predict import ECAP_REFIT, ECAP_REFIT_PAD
+            E_refit = int(E * max(self.pad, ECAP_REFIT_PAD)) + 1
             if self.E_cap is None or E > self.E_cap:
                 self.E_cap = int(E * self.pad) + 1
                 self.stats["grows"] += 1
                 self.prep = None
+            elif resized and E_refit < self.E_cap and ECAP_REFIT:
+                # re-fit at a repartition (no extra re-capture): else a rank that got fewer edges keeps computing up
+                # to its historical maximum E_cap (padding self-loops are real work in every kernel)
+                self.E_cap = E_refit
+                self.stats["shrinks"] = self.stats.get("shrinks", 0) + 1
+                self.prep = None
+            self.E = E
             return self._compact(keep, off, self.n_tgt) + (self.E_cap, E)
 
     def _compact(self, keep, off, N, out_ei=None, out_off=None):
@@ -388,6 +402,7 @@ class SkinNeighborList:
                 g.replay()
                 torch.cuda.current_stream().synchronize()
             self.stats["fast_rebuilds"] = self.stats.get("fast_rebuilds", 0) + 1
+        self.E = int(hf[1])
         return not (hf[0] > thr or hf[2] or hf[1] > self.E_cap or hc[2] or hc[3])
 
     def _capture_prep(self, gp, cell, key):
