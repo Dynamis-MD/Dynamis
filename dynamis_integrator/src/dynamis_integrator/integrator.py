@@ -81,3 +81,8 @@ class DynamisIntegrator(ABC):
 
     def reset(self) -> None:
         pass
+
+    def seed(self, seed: int, device: torch.device) -> None:
+        """Seeds the integrator's own random stream. A no-op for deterministic
+        integrators. The caller passes a seed that differs per rank."""
+        pass
