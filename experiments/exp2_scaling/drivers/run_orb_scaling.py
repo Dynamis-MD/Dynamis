@@ -76,8 +76,9 @@ def parse_args(argv: list[str] | None = None):
     p.add_argument(
         "--edge-chunk-size",
         type=int,
-        default=0,
-        help="Edge chunk size for Orb-Direct (0 disables chunking; requires PR #156)",
+        default=None,
+        help="Edge chunk size for Orb-Direct (default: ORBModel's, 524288; 0 disables "
+        "chunking, whose per-layer edge-MLP transients OOM at 10M atoms k=inf)",
     )
     p.add_argument(
         "--mixed-precision",
@@ -97,9 +98,11 @@ def parse_args(argv: list[str] | None = None):
 def _build_orb_model(args, device, exchanger_cls):
     from dynamis_model.nnp.orb import ORBModel
 
-    edge_chunk_size = (
-        args.edge_chunk_size if args.edge_chunk_size and args.edge_chunk_size > 0 else None
-    )
+    if args.edge_chunk_size is None:
+        from dynamis_model.nnp.orb import DEFAULT_EDGE_CHUNK_SIZE
+
+        args.edge_chunk_size = DEFAULT_EDGE_CHUNK_SIZE
+    edge_chunk_size = args.edge_chunk_size if args.edge_chunk_size > 0 else None
     mixed_precision = None if args.mixed_precision == "none" else args.mixed_precision
     use_fused_kernels = {"auto": "auto", "true": True, "false": False}[
         args.use_fused_kernels
