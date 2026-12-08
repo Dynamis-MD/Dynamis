@@ -424,3 +424,138 @@ DYNAMIS_UMA_ECAP_REFIT=0 DYNAMIS_UMA_CAP_SHRINK=0 DYNAMIS_UMA_RECAPTURE_FRESH_PO
     torchrun --standalone --nproc_per_node=4 $DB --iters 40 --perturb 0.05 --dump old.pt
 python benchmarks/uma_fused/dist_bench.py --compare old.pt new.pt
 ```
+
+## PR E: lean path, the fused UMA-s forward without torch.compile
+
+Branch `pr/uma-lean-path`, on top of PR C and PR D. Only UMA-side Python: new
+`nnp/uma_fused/{lean_backbone, node_ops, edge_mlp_ops, geo_ops}.py`; small edits in `nnp/uma.py` (dispatch),
+`nnp/uma_fused/edge_block.py` (in-place buffers), `nnp/uma_fused/dynamis_fused.py` (assertion). Off by default:
+used when `UMAModel(fused=True)` gets `inference_settings.compile=False` (`dist_bench --settings tf32eager`). The
+compiled path is unchanged.
+
+### Problem
+
+On several ranks `torch.compile` does not compile the backbone's forward (torch 2.13):
+
+- the halo push is called in the layer loop. It must not be traced (`exchanger.py`: inductor would functionalise
+  the in-place writes into peer-mapped memory), so it is a graph break, and dynamo does not support graph breaks
+  inside a `for` loop: "Skipping the frame and falling back to eager". The top-level forward (edge embedding, layer
+  loop, `balance_channels`, final norm) then runs eagerly; only the blocks are compiled, each as its own frame;
+- `torch.distributed.nn.functional.all_reduce` raises under compile, which makes `balance_channels` eager too.
+
+One rank has neither call and compiles as one frame. Measured cost at W=2..16 (kprof, 64k atoms/GPU): 33 more
+whole-tensor device copies per call, 24 more element-wise adds in the backward, 30 more fills, i.e. about 15 ms of
+a 205 ms call. Making the frame compile (custom ops for the collective and the push) hits a second problem:
+`num_local` is an int attribute of the module, so every repartition recompiles the frame.
+
+### Change
+
+No dynamo at all on this path. `lean_backbone.lean_forward` replaces `DistributedESCNMDBackbone.forward`:
+
+| Piece | Function | Kernels |
+|---|---|---|
+| edge geometry: distance, Wigner D, envelope-scaled inverse | `geo_ops.GeoFn` | Triton, fp32, hand-written backward down to `d pos` (deterministic scatter) |
+| 4 layer radial MLPs (to their last hidden) + the EDE radial MLP | `edge_mlp_ops.RadialFn` | one FP16 GEMM for the 5 first layers, Triton LayerNorm+SiLU, per-MLP FP16 GEMMs |
+| edge-degree embedding scatter | existing fused op | |
+| one message-passing layer | `lean_backbone._LayerFn` | `node_ops` (Triton) + cuBLAS FP16 GEMMs + the fused edge op + the exchanger push |
+| charge balance + final norm (l=0 row only) | `lean_backbone._FinalNormFn` | `node_ops` |
+
+`_LayerFn.forward`, in order: charge-balance correction `c` (one `all_reduce` of a [C] vector, from the second
+layer on) -> `h = norm_1(x - c)` (+ system embedding) -> halo push of `h` -> fused edge op -> `x1 = m + (x - c)`
+and `z = norm_2(x1)` in one kernel (m-major FP16 output) -> gate linear, per-degree SO(3) GEMMs, gate activation,
+SO(3) GEMMs -> `x2 = x1 + v`. Points worth checking:
+
+- **Each layer pushes `h`, not `x`.** Ghost rows are read only as edge sources, i.e. as `norm_1` output. The
+  owner computes `norm_1` on its rows anyway; the receiver then needs no norm over ghost rows and the layer I/O is
+  owned rows only (`[n, 9, C]`). Same number of pushes per call (one per layer). The backward returns the ghost
+  gradient of `h` to the owner (`feature_push_backward`), which adds it before its own `norm_1` backward.
+- **The balance correction is never materialised.** `x - c` is formed inside the norm kernels (`c`, `cb`
+  arguments). Backward: `_balance_bwd` adds `-(column sum of gx)/natoms` on the l=0 row in place; the column sum is
+  all-reduced (same structure as autograd through `balance_channels`).
+- **Hand-written backward.** `_LayerFn.backward` returns gradients for `x_in`, the radial `h`, and both Wigner
+  tensors. `node_ops` kernels have forward/backward pairs (`_norm_fwd/_norm_bwd`, `_gate_fwd/_gate_bwd`,
+  `_resid_fwd`); `so3_mm` is the same GEMM with the transposed weight.
+- **Layouts.** Block I/O is atom-major fp32 `[n, 9, C]`; the FFN operands are m-major FP16 `[9, n, C]`, so every
+  degree l is one plain GEMM over a row range.
+- **Runtime shapes.** n, N, E are kernel arguments. Triton compiles once per constexpr variant, never per size: a
+  repartition recompiles nothing. The whole-call CUDA graph is re-captured when N changes, as before.
+- **In-place buffers in the edge op** (`edge_block.py`): `hbuf_for` hands the radial MLP the block's fixed-address
+  `h` buffer, and the norm backward writes `dOut` into the op's `dout` buffer; `_fwd` / `_bwd` skip their copy when
+  the pointers are equal (`data_ptr()` guards). The compiled path still passes its own tensors and copies.
+- **Numerics** follow the FP16-patched compiled path (`fairchem_patches`, `fp16_patches`): same casts, FP16 GEMM
+  operands, fp32 norms. Differences are fp32 summation order only.
+- **Requirements** (asserted in `enable_lean` / `lean_forward` / `UMAModel`): uma-s, one system per call, charge
+  balance without spin-balanced channels, the fixed Wigner frame (`geo_ops.supported(backbone)`), and on several
+  ranks the whole-call graph (replay-safe exchanger, PR C). The
+  piecewise multi-rank graph with `compile=False` raises.
+
+### Results
+
+16 GPUs, 4 nodes, one NVLink domain, ms per call (energy + forces), fused + whole-call graph + skin 0.5 A. Measured
+on the development branch, which also had PR F's counters and PR I's receive slots (worth about 1 %):
+
+| atoms/GPU | path | W=1 | W=2 | W=4 | W=8 | W=16 | W=16 vs W=1 |
+|---|---|---|---|---|---|---|---|
+| 32k | lean | 78.1 | 84.7 | 85.6 | 84.8 | 88.7 | 88 % |
+| 32k | compiled | 85.8 | | | | 105.3 | 81.5 % |
+| 64k | lean | 156.5 | 166.1 | 166.9 | 172.9 | 173.0 | 90.5 % |
+| 64k | compiled | 174.8 | | | | 205.3 | 85 % |
+
+Lean is 9–10 % faster on one GPU and 15.8 % faster at W=16. Per-kernel profile at 64k, W=16 minus W=1: +25 ms,
+of which 15.1 waiting in the push synchronisation, 4.5 NCCL, 2.0 device copies, 1.8 push data movement, 1.2 GEMMs.
+
+### Verification of this branch
+
+1 node, 4 GB200, uma-s-1p2, fused + whole-call graph + skin 0.5 A:
+
+- **Kernel checks** (max |diff| / max |ref| against the patched fairchem modules): node ops h 1.6e-7, x2 3.4e-4,
+  y0 2.1e-4, d/dm 1.8e-4, d/dx 1.7e-4; radial MLP forward <= 7.2e-4, d/d(dist) 3.1e-4; geometry dist 1.4e-7,
+  Wigner D 2.2e-6, D^-1 with envelope 2.9e-6, d/d(pos) 4.8e-7.
+- **`test_uma_fused_model.py`:** 2 passed (`compile=True` and `compile=False`; needs `DYNAMIS_DATA_DIR`).
+- **Forces against the FP32 reference, 16k atoms:** rel 1.47e-3 (lean, W=1), 1.49e-3 (lean, W=4), 1.49e-3 (compiled,
+  W=4), 1.49e-3 (lean, W=2, no CUDA graph). Lean against compiled at W=4: 7.1e-4; lean W=4 against W=1: 6.7e-4.
+- **Speed:** 16k, W=4: 13.84 ms/call lean (first call 19.9 s) against 16.55 ms compiled (first call 56.9 s).
+  32k/GPU, W=4: 85.20 ms/call, 64.65 GiB allocated.
+- **`dist_bench --recapture-test`, W=2:** OK.
+- **MD, 16k, W=4, repartition every 20 steps:** 14.07–14.20 ms/step, no hang.
+- **`dynamis/tests`, W=2:** 68 passed, 17 skipped.
+
+### Two problems on main found during this verification (neither is caused by this stack)
+
+**1. Halo send and receive lists can disagree by one row.** `build_halo_maps` derives a rank's send lists and
+receive lists from that rank's own radius graph and relies on the graph being symmetric. Across a periodic boundary
+the two ranks compare different float32 expressions with the ghost cutoff (`x_i - (x_j + shift)` on one,
+`x_j - (x_i - shift)` on the other), so a pair at the cutoff can be an edge on one rank only. The sender then pushes
+one row more or fewer than the receiver's ghost block holds; until the next halo build every push shifts the rows
+behind it and overwrites the first row of the next peer's block, or leaves the last row with stale data of the
+shared buffer.
+
+- Reproduced with `build_halo_maps` alone (main's `dynamis_state`, 128k atoms, W=4, positions jittered by 0.05 A):
+  41 of 3000 builds have one pair of ranks that disagree (sender one row more 21 times, one fewer 20 times). All 41
+  pairs cross a periodic boundary and are within 6e-6 A of the 6.5 A ghost cutoff.
+- In MD (128k, W=4, 0.5 fs, 240 steps, halo rebuilt about every 6 steps) about a third of the runs leave the common
+  energy trajectory by 50–80 meV (once 1.66 eV, once a device assert on a garbage atom type) from the step after
+  such a build; runs without it agree to 2–4 meV of -1 273 892 eV. Lean and compiled paths, device and host
+  synchronisation alike.
+- With the send lists taken from the peers' receive lists after every halo build (two small all-gathers; branch
+  `claude/halo-reconcile`, based on main, not part of this stack): 36 of 36 runs within 2.2–3.8 meV, 17 of them
+  with at least one build that needed the correction.
+
+**2. `dynamis/tests` on 2 ranks sometimes aborts with "CUDA error: an illegal memory access"** when the LJ reference
+fixtures are missing (31 tests fail with FileNotFoundError; the abort comes in a later test). Rate: 2 of 8 runs on
+main (347394d), 2 of 6 on this branch, 2 of 10 on PR H's branch. Not seen with the fixtures present (few runs).
+Cause not investigated.
+
+### Tests
+
+- `benchmarks/uma_fused/check_node_ops.py`, `check_edge_mlp.py`, `check_geo.py`: each kernel group, forward and
+  backward, against the patched fairchem modules with random upstream gradients (tolerances in the scripts; the FP16
+  parts agree to about 1e-3 relative, the fp32 parts to 1e-5).
+- `dynamis_model/tests/uma_fused/test_uma_fused_model.py` now runs with `compile=True` and `compile=False`.
+- End to end against the FP32 reference (`fp32_reference.py` / `compare_reference.py` of PR #176), 16k atoms.
+
+### Not in this PR
+
+- Repartition still re-captures the whole-call graph when N changes (about 0.3 s). Padding N to a capacity is a
+  separate change.
+- `balance_channels` uses the plain collective; the lean path does not use `torch.distributed.nn`.
