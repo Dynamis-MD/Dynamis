@@ -559,3 +559,45 @@ Cause not investigated.
 - Repartition still re-captures the whole-call graph when N changes (about 0.3 s). Padding N to a capacity is a
   separate change.
 - `balance_channels` uses the plain collective; the lean path does not use `torch.distributed.nn`.
+
+## PR F: device-side counters of the time a rank waits for its peers
+
+Branch `pr/push-wait-counters`, on top of PR E. Files: `exchange/ipc_exchange_kernels.cu` (`dev_sync_kernel`),
+`exchanger.{hpp,cu}`, bindings, `comm/exchanger.py`, new `comm/wait_timer.py`, two call sites in `nnp/uma.py`, one
+in `uma_fused/lean_backbone.py`. No behaviour change; the counters are the load measurement PR H needs.
+
+Why on the device: with the whole-call CUDA graph (PR C) the host sees one replay per step. Every rank's step takes
+the same wall time, because all ranks synchronise in every layer. A slow rank is visible only as the time the
+*other* ranks spend waiting, and that happens inside the graph.
+
+- **Push synchronisation.** `dev_sync_kernel` already spins until every peer's generation counter has arrived.
+  It now reads `%globaltimer` when it starts and when the last peer arrives and adds the difference to
+  `DevPushMeta.wait_stats[0]` (ns) and 1 to `wait_stats[1]` (syncs). One thread, two 64-bit adds per sync; the
+  buffer has a fixed address, so it is safe in a captured graph. `FeatureExchanger::copy_wait_stats(out)` enqueues
+  a device copy of the two counters (no host sync), so a caller can snapshot them per step and read them later.
+- **NCCL collectives.** `wait_timer.py`: one-thread Triton kernels record `globaltimer` before and after an
+  `all_reduce` and accumulate the difference in a device tensor. Two forms: `timed_all_reduce` (custom op
+  `dynamis::wait_timer_mark` around `dist_nn.all_reduce`, usable under `torch.compile`, used by the compiled
+  `balance_channels`) and `timed_all_reduce_` (in place, used by the lean path). Disabled (`wait_timer.enable`
+  not called): both are the plain collective.
+- An `all_reduce` on the stream is not only waiting: it includes the reduction itself (tens of µs for a [C]
+  vector). For load measurement the constant part cancels between ranks.
+
+Checks: `benchmarks/comm/check_push_graph.py` step 5 (the last rank sleeps on its GPU before each of 20 graph
+replays: every other rank must count at least 0.6x the sleep as waiting, the slow rank at most 0.4x, 2 syncs per
+replay); `benchmarks/comm/check_wait_timer.py` (rank 1 sleeps before every `all_reduce`: eager, in place, and
+inside `torch.compile` + CUDA graph; gradients equal to `dist_nn.all_reduce`).
+
+### Verification of this branch
+
+Run on a build of PR H's branch, whose `dynamis_model` tree is identical to this one (1 node, 4 GB200):
+
+- **Exchanger suites** (`test_gpu_direct_exchanger.py`, `test_ipc_*`, `test_push_buffer*`): 537 passed, with the new
+  `test_padded_exchanger_wait_counters_2gpu`.
+- **`check_push_graph.py`, W=4:** PASS on every rank. For a 2.222 ms sleep per replay on the last rank, the three
+  other ranks count 1.966–1.967 ms as waiting and the sleeping rank 0.009 ms.
+- **`check_wait_timer.py`, W=2** (rank 1 sleeps about 1 ms before every `all_reduce`): rank 0 counts 0.94 ms/step
+  eager, 0.96 in place, 1.10 compiled + graph; rank 1 counts 0.01–0.05; gradients match `dist_nn.all_reduce`.
+- **UMA-s 16k, W=4, counters in the graph:** forces equal to PR E's within PR C's run-to-run floor (rel 5.1e-5
+  compiled, 7.4e-5 lean; energies bitwise equal). 16.56 ms (compiled) and 13.87 ms (lean) per call against 16.55 and
+  13.84 without the counters.
