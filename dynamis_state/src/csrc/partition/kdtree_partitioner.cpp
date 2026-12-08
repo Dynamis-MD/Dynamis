@@ -4,7 +4,7 @@
 //   1. Unweighted:     edge_counts undefined, no SimulationConfig
 //   2. User-weighted:  edge_counts set on MolecularInfo
 //   3. Auto-weighted:  edge_counts undefined + SimulationConfig provided
-//      → builds graph at cutoff, computes edge_counts, stores edge_index
+//      → builds graph at cutoff, computes edge_counts
 
 #include "dynamis_state/partitioner.hpp"
 #include "dynamis_state/kdtree.hpp"
@@ -120,7 +120,6 @@ PartitionMessagePassingInfo KDTreePartitioner::partition(const MolecularInfo &st
 // Mode 3: auto-compute edge weights via radius_graph_pbc (CUDA required).
 // Builds graph at config.cutoff, counts edges per atom (dst-based),
 // then partitions by cumulative edge cost.
-// Stores graph in info.edge_index for downstream NNP model use.
 // ---------------------------------------------------------------------------
 PartitionMessagePassingInfo KDTreePartitioner::partition(const MolecularInfo &state,
                                                          const DistEnvironment &env,
@@ -159,9 +158,6 @@ PartitionMessagePassingInfo KDTreePartitioner::partition(const MolecularInfo &st
 
     // Partition using computed weights
     auto info = do_partition(state, env, edge_counts);
-
-    // Store graph for downstream use
-    info.edge_index = edge_idx;
 
     t.stop();
 

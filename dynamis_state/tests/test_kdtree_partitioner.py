@@ -350,20 +350,6 @@ class TestKDTreeAutoWeighted:
         assert info.partition_id.min().item() >= 0
         assert info.partition_id.max().item() < 4
 
-    def test_auto_weighted_edge_index_populated(self):
-        """Mode 3 should populate edge_index [2, E] at cutoff radius."""
-        device = torch.device("cuda")
-        state = _make_global_state(100, device)
-        cfg = _make_sim_config(3.0, device)
-        env = _make_env(rank=0, world_size=4)
-
-        info = KDTreePartitioner().partition(state, env, cfg)
-
-        assert info.edge_index is not None
-        assert info.edge_index.dim() == 2
-        assert info.edge_index.shape[0] == 2
-        assert info.edge_index.shape[1] > 0  # should have edges in 10x10x10 box
-
     def test_auto_weighted_covers_all_atoms(self):
         """Union of partition_indices across all ranks = arange(N)."""
         device = torch.device("cuda")
@@ -380,60 +366,6 @@ class TestKDTreeAutoWeighted:
 
         combined = torch.cat(all_indices)
         assert torch.equal(combined.sort()[0], torch.arange(N, device=device))
-
-    def test_unweighted_no_edge_index(self):
-        """Mode 1 (unweighted, no config) should NOT populate edge_index."""
-        device = torch.device("cuda")
-        state = _make_global_state(50, device)
-        env = _make_env(rank=0, world_size=2)
-
-        info = KDTreePartitioner().partition(state, env)
-        assert info.edge_index is None
-
-
-@requires_cuda
-class TestEdgeIndexHalo:
-    """Test that build_halo_maps populates edge_index_halo."""
-
-    def test_halo_edge_index_populated(self):
-        """build_halo_maps should store the halo graph in edge_index_halo."""
-        device = torch.device("cuda")
-        state = _make_global_state(60, device)
-        cfg = _make_sim_config(3.0, device)
-        env = _make_env(rank=0, world_size=3)
-
-        p = KDTreePartitioner()
-        info = p.partition(state, env)
-        assert info.edge_index_halo is None
-
-        p.build_halo_maps(info, state, env, cfg)
-
-        assert info.edge_index_halo is not None
-        assert info.edge_index_halo.dim() == 2
-        assert info.edge_index_halo.shape[0] == 2
-        assert info.edge_index_halo.shape[1] > 0
-
-    def test_halo_graph_has_more_edges(self):
-        """Halo graph (cutoff+buffer, local targets) should have >= edges than the
-        cutoff graph restricted to local targets."""
-        device = torch.device("cuda")
-        state = _make_global_state(100, device)
-        cfg = _make_sim_config(3.0, device)
-        env = _make_env(rank=0, world_size=4)
-
-        p = KDTreePartitioner()
-        # Mode 3: get cutoff graph
-        info = p.partition(state, env, cfg)
-        pid = info.partition_id.to(device)
-        E_cutoff = int((pid[info.edge_index[1]] == 0).sum())
-
-        # build_halo_maps: get cutoff+buffer graph
-        p.build_halo_maps(info, state, env, cfg)
-        E_halo = info.edge_index_halo.shape[1]
-
-        assert (
-            E_halo >= E_cutoff
-        ), f"Halo graph ({E_halo} edges) should have >= cutoff graph ({E_cutoff} edges)"
 
 
 @requires_cuda

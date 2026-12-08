@@ -74,8 +74,6 @@ The primary output of the partitioner pipeline. Each rank holds one of these, po
 | `recv_offsets` | `[W + 1]` int64 | CSR row pointers for the receive map |
 | `recv_ghost_indices` | `[total_recv]` int64 | Ghost slot indices (starting at `num_local`) for received atoms |
 | `interior_mask` | `[num_local]` bool | `true` = atom has no neighbours on another rank (no halo needed) |
-| `edge_index_halo` | `[2, E']` int64 | Neighbour graph built at `cutoff + ghost_buffer`; stored for downstream NNP use |
-| `edge_index` | `[2, E]` int64 | Neighbour graph built at `cutoff`; only present in auto-weighted partition mode |
 
 **CSR layout:** `send_offsets[r]..send_offsets[r+1]` indexes the slice of `send_local_indices` that holds atoms destined for rank `r`. The same convention applies to `recv_offsets` / `recv_ghost_indices`. After halo exchange, the local tensor on a given rank has shape `[num_local + total_recv, ...]`, with ghost atoms occupying slots `num_local..num_local+total_recv-1`.
 
@@ -163,7 +161,7 @@ Recursive binary space partitioning. Repeatedly bisects the atom set along the l
 |---|---|---|
 | Unweighted | `edge_counts` undefined, no `SimulationConfig` | Each bisection split is at the median atom position |
 | User-weighted | `edge_counts` defined on `MolecularInfo` | Split point is the cumulative-weight median |
-| Auto-weighted | `edge_counts` undefined + `SimulationConfig` passed | Builds radius graph at `cutoff`, counts dst-side edges per atom, uses those counts as weights; stores graph in `info.edge_index` |
+| Auto-weighted | `edge_counts` undefined + `SimulationConfig` passed | Builds radius graph at `cutoff`, counts dst-side edges per atom, uses those counts as weights |
 
 On CUDA, bisection is delegated to `kdtree_bisect_cuda()`. On CPU, a recursive C++ fallback (`kdtree_bisect()`) is used. Both produce the same `partition_id` tensor.
 
@@ -311,7 +309,6 @@ SimulationConfig
    ├── send_offsets / send_local_indices (CSR)
    ├── recv_offsets / recv_ghost_indices (CSR)
    ├── interior_mask [num_local]
-   ├── edge_index_halo [2, E']
    └── global_send_recv_matrix (row[rank] filled)
          │
          ▼
