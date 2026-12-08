@@ -108,6 +108,7 @@ PYBIND11_MODULE(dynamis_model_impl, m)
                  py::arg("grad_output"))
             .def("replay_safe", &dynamis_model::FeatureExchanger::replay_safe)
             .def("refresh_dev_meta", &dynamis_model::FeatureExchanger::refresh_dev_meta)
+            .def("copy_wait_stats", &dynamis_model::FeatureExchanger::copy_wait_stats)
             // --- IPC configuration & legacy helpers ---
             .def_static("supports_fabric_handles",
                         &dynamis_model::FeatureExchanger::supports_fabric_handles,

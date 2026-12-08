@@ -398,6 +398,12 @@ class GPUDirectExchanger(Exchanger):
         valid across replays and halo rebuilds (UMAModel then captures the whole call instead of piecewise)."""
         return bool(self.is_ipc_setup and not self._is_single_rank() and self.exchanger.replay_safe())
 
+    def copy_wait_stats(self, out: torch.Tensor) -> None:
+        """Asynchronously copy (ns, syncs) into out (int64 CUDA [2]): the time this rank spent waiting for its
+        peers in device-sync pushes since setup, counted on the GPU (also inside CUDA-graph replays; stays 0 on
+        the host-sync path). No host sync: snapshot it every step, subtract at the end of a window."""
+        self.exchanger.copy_wait_stats(out)
+
     def _capture_flags(self) -> None:
         # the drift flag's device->host copy + event must not be frozen into a graph: an eager push (positions, every
         # call) carries it

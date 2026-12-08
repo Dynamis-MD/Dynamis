@@ -16,6 +16,7 @@ Enabled by UMAModel for fused=True with compile=False (enable_lean). Single syst
 import torch
 import torch.distributed as dist
 
+from dynamis_model.comm.wait_timer import timed_all_reduce_
 from dynamis_model.nnp.uma_fused import node_ops as K
 from dynamis_model.nnp.uma_fused.node_ops import NormW
 
@@ -48,9 +49,7 @@ class CallCtx:
 
 
 def _all_reduce(t):
-    t = t.contiguous()
-    dist.all_reduce(t)
-    return t
+    return timed_all_reduce_(t.contiguous())     # plain dist.all_reduce unless the wait timer is enabled
 
 
 def _balance_corr(x, cc: CallCtx):

@@ -309,11 +309,20 @@ __global__ void dev_push_bwd_kernel(const float *__restrict__ grad,
 
 // One block. Thread 0 publishes generation g = own + 1 (after the drift flag), then thread r waits
 // for rank r.
+__device__ __forceinline__ unsigned long long globaltimer_ns()
+{
+    unsigned long long t;
+    asm volatile("mov.u64 %0, %%globaltimer;" : "=l"(t));
+    return t;
+}
+
 __global__ void dev_sync_kernel(const DevPushMeta *__restrict__ m)
 {
     __shared__ uint32_t g_s, acc_s;
+    __shared__ unsigned long long t0_s;
     uint32_t *c = m->my_counter;
     if (threadIdx.x == 0) {
+        t0_s = globaltimer_ns();
         const uint32_t g = ld_vol(c) + 1u;
         if (m->wd_local)
             c[1 + (g & 1u)] =
@@ -337,6 +346,10 @@ __global__ void dev_sync_kernel(const DevPushMeta *__restrict__ m)
             __nanosleep(32);
     }
     __syncthreads();
+    if (threadIdx.x == 0 && m->wait_stats) { // all peers have arrived: time since this rank arrived
+        atomicAdd(m->wait_stats, globaltimer_ns() - t0_s);
+        atomicAdd(m->wait_stats + 1, 1ull);
+    }
     if (m->wd_global) {
         uint32_t acc = 0;
         for (int64_t r = threadIdx.x; r < W; r += blockDim.x) {

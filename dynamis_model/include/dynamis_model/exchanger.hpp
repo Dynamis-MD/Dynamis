@@ -41,6 +41,7 @@ struct DevPushMeta {
     const int64_t *peer_words; // [W] base of every rank's sync words (own included), 0 = none
     const int32_t *wd_local;   // drift-watchdog flags, nullptr = off
     int32_t *wd_global;
+    unsigned long long *wait_stats; // [2]: ns spent waiting in dev_sync, number of syncs
     int64_t num_local;
     int64_t total_send;
     int64_t total_recv;
@@ -353,6 +354,11 @@ public:
     torch::Tensor feature_push_backward_dev(const torch::Tensor &grad_output);
     bool replay_safe() const { return dev_sync_ && dev_meta_ready_; }
     void refresh_dev_meta();
+    // Time this rank spent waiting for its peers in dev_sync ({ns, syncs}, accumulated on the device,
+    // also inside CUDA-graph replays): busy time = wall - wait gives the rank's load for speed-aware
+    // partitioning. Asynchronous copy of the counter into out (int64 CUDA [2]) on the current stream,
+    // so per-step snapshots need no host sync. Zeros when there is no counter yet.
+    void copy_wait_stats(torch::Tensor out);
 
     torch::Tensor feature_push_backward(
         const torch::Tensor &grad_output,
@@ -434,6 +440,7 @@ private:
     bool dev_meta_ready_ = false;
     DevPushMeta *dev_meta_ =
             nullptr; // allocated once, never moves (address baked into CUDA graphs)
+    unsigned long long *wait_stats_ = nullptr; // [2], same lifetime as dev_meta_
 
     torch::Tensor send_local_indices_;
     torch::Tensor x_buffer_;         // [num_slots_ * max(1, N_local + N_ghost), max_feature_dim_]

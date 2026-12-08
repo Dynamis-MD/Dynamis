@@ -8,6 +8,7 @@ configure_compile_cache()
 import torch
 import torch.distributed as dist
 import torch.distributed.nn.functional as dist_nn
+from dynamis_model.comm import wait_timer as _wait_timer
 import torch.nn as nn
 import numpy as np
 from torch.profiler import record_function
@@ -122,7 +123,8 @@ def balance_channels_batched(
         system_sums.index_add_(0, batch[:num_local], channels_to_balance_local)
 
     if dist.is_initialized() and dist.get_world_size() > 1:
-        system_sums = dist_nn.all_reduce(system_sums, op=torch.distributed.ReduceOp.SUM)
+        # bracketed by the wait timer when it is enabled (speed-aware load balancing); else dist_nn.all_reduce
+        system_sums = _wait_timer.timed_all_reduce(system_sums)
 
     target_sums = (target - target_offset).unsqueeze(1).expand(-1, n_channels)
 
@@ -255,7 +257,7 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
                         local_sum = local_sum_cuda.cpu()
                         local_count = local_count_cuda.cpu()
                     else:
-                        local_sum = dist_nn.all_reduce(local_sum)
+                        local_sum = _wait_timer.timed_all_reduce(local_sum)
                         dist.all_reduce(local_count)
 
                     # Match eSCNMDMoeBackbone behavior for include_self

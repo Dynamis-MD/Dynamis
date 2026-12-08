@@ -15,6 +15,8 @@ integer-valued floats (global atom id + a per-call / per-column offset), so ever
      partitioner seed via positions jitter -> other ghosts, same row capacity if it fits), the SAME graph replayed
      again == REF (DevPushMeta refreshed in place). Skipped (reported) when the new halo needs another n_full.
   4. timing: graph replay of [fwd + bwd] vs the same eager on DEV and on REF.
+  5. wait counter (copy_wait_stats): the last rank sleeps on its GPU before each of 20 replays; every other rank
+     must count about that sleep as time waited in dev_sync (2 syncs per replay), the slow rank much less.
 Prints PASS / FAIL per rank.
 """
 import argparse
@@ -183,9 +185,34 @@ def main():
     t_dev = t(lambda: dev_fwd_bwd(xg))
     t_ref = t(lambda: ref_fwd_bwd(xg, dx.n_full))
 
+    # 5. wait counter
+    nrep, slow = 20, rank == W - 1
+    e0, e1 = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+    e0.record()
+    if slow:
+        torch.cuda._sleep(4_000_000)
+    e1.record()
+    torch.cuda.synchronize()
+    t_sleep = torch.tensor([e0.elapsed_time(e1) if slow else 0.0], device=dev)      # ms
+    dist.all_reduce(t_sleep)
+    snap = torch.zeros(2, 2, dtype=torch.int64, device=dev)
+    dx.copy_wait_stats(snap[0])
+    for _ in range(nrep):
+        if slow:
+            torch.cuda._sleep(4_000_000)
+        graph.replay()
+    dx.copy_wait_stats(snap[1])
+    torch.cuda.synchronize()
+    wait_ns, syncs = (snap[1] - snap[0]).tolist()
+    wait_ms = wait_ns / 1e6 / nrep
+    if syncs != 2 * nrep:
+        fails.append(f"wait counter: {syncs} syncs in {nrep} replays")
+    if (wait_ms > 0.4 * t_sleep.item()) if slow else (wait_ms < 0.6 * t_sleep.item()):
+        fails.append(f"wait counter: waited {wait_ms:.3f} ms per replay, slow rank slept {t_sleep.item():.3f} ms")
+
     msg = (f"rank {rank}: n_local {n_local} n_full {n_full0} F {F} | phase3 {phase3} | fwd+bwd us: graph {t_graph:.1f} "
-           f"dev-eager {t_dev:.1f} host-eager {t_ref:.1f} | " + ("PASS" if not fails else f"FAIL {len(fails)}: " +
-                                                                   "; ".join(fails[:4])))
+           f"dev-eager {t_dev:.1f} host-eager {t_ref:.1f} | waited {wait_ms:.3f} of {t_sleep.item():.3f} ms | "
+           + ("PASS" if not fails else f"FAIL {len(fails)}: " + "; ".join(fails[:4])))
     for r in range(W):
         if r == rank:
             print(msg, flush=True)

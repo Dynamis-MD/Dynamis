@@ -36,6 +36,8 @@ FeatureExchanger::~FeatureExchanger()
         teardown();
     if (dev_meta_)
         cudaFree(dev_meta_);
+    if (wait_stats_)
+        cudaFree(wait_stats_);
 }
 
 std::vector<uint8_t> FeatureExchanger::prepare_setup(
@@ -103,12 +105,36 @@ void FeatureExchanger::refresh_dev_meta()
         TORCH_CHECK(err == cudaSuccess,
                     "cudaMalloc(DevPushMeta) failed: ", cudaGetErrorString(err));
     }
+    if (wait_stats_ == nullptr) {
+        auto err = cudaMalloc(reinterpret_cast<void **>(&wait_stats_),
+                              2 * sizeof(unsigned long long));
+        TORCH_CHECK(err == cudaSuccess,
+                    "cudaMalloc(wait_stats) failed: ", cudaGetErrorString(err));
+        err = cudaMemsetAsync(wait_stats_, 0, 2 * sizeof(unsigned long long), stream);
+        TORCH_CHECK(err == cudaSuccess, "wait_stats reset failed: ", cudaGetErrorString(err));
+    }
+    h.wait_stats = wait_stats_;
     // stream-ordered after every earlier push / graph replay that still reads the old state
     auto err = cudaMemcpyAsync(dev_meta_, &h, sizeof(h), cudaMemcpyHostToDevice, stream);
     TORCH_CHECK(err == cudaSuccess, "DevPushMeta upload failed: ", cudaGetErrorString(err));
     err = cudaStreamSynchronize(stream);
     TORCH_CHECK(err == cudaSuccess, "DevPushMeta upload sync failed: ", cudaGetErrorString(err));
     dev_meta_ready_ = true;
+}
+
+void FeatureExchanger::copy_wait_stats(torch::Tensor out)
+{
+    TORCH_CHECK(out.is_cuda() && out.scalar_type() == torch::kLong && out.is_contiguous() &&
+                        out.numel() == 2,
+                "copy_wait_stats: out must be a contiguous int64 CUDA tensor of 2 elements");
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(out.device().index()).stream();
+    cudaError_t err;
+    if (wait_stats_ == nullptr)
+        err = cudaMemsetAsync(out.data_ptr(), 0, 2 * sizeof(int64_t), stream);
+    else
+        err = cudaMemcpyAsync(out.data_ptr(), wait_stats_, 2 * sizeof(unsigned long long),
+                              cudaMemcpyDeviceToDevice, stream);
+    TORCH_CHECK(err == cudaSuccess, "copy_wait_stats failed: ", cudaGetErrorString(err));
 }
 
 torch::Tensor FeatureExchanger::feature_push_forward_dev(const torch::Tensor &local_features,

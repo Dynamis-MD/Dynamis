@@ -786,3 +786,44 @@ if __name__ == "__main__":
     test_gpu_direct_exchanger_halo_rebuild_reuses_handles_2gpu()
     test_gpu_direct_exchanger_asymmetric_overflow_partial_realloc_2gpu()
     test_gpu_direct_exchanger_feature_dim_growth_2gpu()
+
+
+def _worker_wait_counters(rank, world_size, result_dict):
+    """Worker: the device-side wait counters of the device-sync push."""
+    from dynamis_model.comm.exchanger import PaddedGPUDirectExchanger
+
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+    dist.init_process_group("nccl", init_method="tcp://127.0.0.1:29500", rank=rank, world_size=world_size)
+
+    F, pushes = 16, 5
+    n_local = N_LOCAL[rank]
+    info = _build_partition_info(rank, world_size, device)
+    exchanger = PaddedGPUDirectExchanger(max_feature_dim=F)
+    exchanger.setup_exchanger(F, info, device)
+    stats = torch.zeros(2, 2, dtype=torch.int64, device=device)
+    exchanger.copy_wait_stats(stats[0])
+    x = torch.ones(n_local, F, dtype=torch.float32, device=device)
+    for _ in range(pushes):
+        out = exchanger.feature_push_forward(x, info)
+        exchanger.feature_push_backward(torch.ones_like(out), [n_local, F], info)
+    exchanger.copy_wait_stats(stats[1])  # enqueued: no host sync needed before it
+    torch.cuda.synchronize()
+    ns, syncs = (stats[1] - stats[0]).tolist()
+    replay_safe = exchanger.replay_safe
+
+    exchanger.exchanger.teardown()
+    dist.destroy_process_group()
+    result_dict[rank] = {"ns": ns, "syncs": syncs, "expected": 2 * pushes if replay_safe else 0}
+
+
+def test_padded_exchanger_wait_counters_2gpu():
+    """One counted synchronisation per device-sync push (forward and backward); none on the host-sync path."""
+    world_size = 2
+    mp.set_start_method("spawn", force=True)
+    result_dict = mp.Manager().dict()
+    mp.spawn(_worker_wait_counters, args=(world_size, result_dict), nprocs=world_size, join=True)
+    for rank in range(world_size):
+        r = result_dict[rank]
+        assert r["syncs"] == r["expected"], f"Rank {rank}: {r['syncs']} syncs counted, expected {r['expected']}"
+        assert 0 <= r["ns"] < 60e9, f"Rank {rank}: waited {r['ns']} ns"
