@@ -559,3 +559,80 @@ Cause not investigated.
 - Repartition still re-captures the whole-call graph when N changes (about 0.3 s). Padding N to a capacity is a
   separate change.
 - `balance_channels` uses the plain collective; the lean path does not use `torch.distributed.nn`.
+
+## PR I: persistent receive slots; the compiled UMA path pushes the norm_1 output
+
+Branch `pr/halo-push-slots`, on top of PR E. Files: `exchanger.hpp`, `exchange/ipc_exchanger.cpp`,
+`exchange/ipc_exchange_kernels.cu`, `exchanger.cu`, bindings, `comm/exchanger.py`, `comm/feature_push.py`,
+`nnp/uma.py`, `uma_fused/lean_backbone.py`, `benchmarks/comm/check_push_graph.py`. This one changes the
+exchanger's buffer layout and adds a push variant, so it is the PR to discuss; nothing else depends on it.
+Switches: `DYNAMIS_UMA_OPT` without `slot_push` / `push_norm`; `PaddedGPUDirectExchanger.persistent_slots = 0`
+(default for every other user of the exchanger).
+
+### What a forward push does today (device path, PR C)
+
+`out = empty(n_full, F)`; copy the owned rows in; the peers write this rank's ghost rows into its x buffer (two
+slots that alternate between consecutive pushes); gather the ghost rows from the slot into `out`; pad rows. Per
+push: one allocation, one owned-row copy, one ghost gather.
+
+### Change 1: one persistent slot per push of a call (`slot_push`)
+
+- The x buffer gets `2 + persistent_slots` slots (`set_x_layout`, applied at the next setup; the two alternating
+  slots stay for all existing callers). `feature_push_forward_slot(x, n_out, slot)` copies the owned rows into the
+  slot, lets the peers write their rows into the same slot (`dev_push_fwd_kernel(..., slot_override)`), runs the
+  usual synchronisation and returns a tensor over the slot's memory. No allocation, no gather.
+- **Why it is safe.** Every rank runs the same push sequence. A peer writes slot k of this rank again only in the
+  next call's push k, which it can reach only after passing the synchronisations of this call's later pushes and of
+  the backward, i.e. after this rank has finished reading slot k (forward edge op, and backward: the edge op's
+  backward reads its saved input). The caller's contract: use each slot once per call.
+- **Why a tensor of its own, not a view of the buffer.** Views share the base's autograd version counter: writing
+  slot k+1 would invalidate slot k's tensor saved for backward. `torch::from_blob` with a deleter that holds the
+  buffer's storage gives each slot its own version counter and keeps the memory alive.
+- **Padding rows** of a slot hold whatever finite values were there; the buffer is zeroed at allocation. (The
+  plain push pads with copies of row 0. Padding rows are never edge sources.)
+- **Addresses.** The slot tensors move only when the x buffer is re-allocated. `PaddedGPUDirectExchanger` bumps
+  `generation` then, and `generation` is part of the whole-call graph key, so the graph is re-captured.
+- **Buffer size.** Each persistent slot must hold `n_full` rows (owned + padded ghosts), hence `min_x_rows`. The
+  metadata header carries the slot count (`hdr.reserved`) so that peers import the right mapping size. uma-s, 64k
+  atoms/GPU: 4 slots x 94k rows x 1152 floats = about 1.7 GB more exchanger memory, and the same amount less in
+  per-call tensors.
+
+### Change 2: the compiled backbone pushes `h = norm_1(x)` (`push_norm`)
+
+`_block_push_norm`: as in the lean path (PR E), the owner pushes its `norm_1` output at the start of every layer
+instead of `x` after it. Ghost rows are no longer normalised by the receiver, the embedding push before the first
+layer disappears, and the blocks carry owned rows only (no `cat` with stale ghost rows). Pushes per call: one per
+layer, as before.
+
+### Results
+
+Measured on the development branch at W=4: about 1 % per call for both changes together. The gain is small because
+the copies it removes are about 2 ms of a 200 ms call; the reason to consider it is the interface (a push whose
+result is the activation), not the speed.
+
+### Verification of this branch
+
+1 node, 4 GB200, UMA-s, fused + whole-call graph + skin 0.5 A:
+
+| run | slots + push_norm | push_norm only | both off |
+|---|---|---|---|
+| compiled, 16k, W=4, ms/call | 16.21 | 16.39 | 16.51 |
+| lean, 16k, W=4, ms/call | 13.82 | | 14.49 |
+| compiled, 32k/GPU, W=4, ms/call | 101.60 | | 102.02 |
+| lean, 32k/GPU, W=4, ms/call | 85.29 | | 85.30 |
+| compiled, 32k/GPU, max allocated | 66.3 GiB | | 70.0 GiB |
+
+- **Forces:** against the FP32 reference at 16k, rel 1.49e-3 with and without the switches, both paths. Switches on
+  against off: rel 2.2e-4 (compiled; `push_norm` moves the norm to the owner, so the FP16 inputs differ) and 7.7e-5
+  (lean, PR C's run-to-run floor). Energies bitwise equal.
+- **Exchanger suites:** 537 passed, with the new `test_padded_exchanger_persistent_slots_2gpu`.
+- **`check_push_graph.py`, W=2 and W=4:** PASS on every rank, with step 3b (slot pushes in a graph, re-setup).
+- **`dist_bench --recapture-test`, W=2**, compiled and lean with slots: OK.
+- **MD, 16k, W=4, repartition every 20 steps, 120 steps:** compiled 16.7 ms/step, lean 14.1 ms/step, no hang.
+
+### Open points for the discussion
+
+- Is `set_x_layout` + a slot index the right interface, or should the exchanger own the "push k of a call" notion?
+- The contract "one slot per push of a call, every rank the same sequence" is not checked at run time.
+- `hdr.reserved` is reused for the slot count (0 = old layout); a named field would be cleaner if the header may
+  change.
