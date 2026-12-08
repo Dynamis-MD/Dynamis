@@ -639,3 +639,84 @@ values and the partitioners without support raise.
 Run on a build of PR H's branch, whose `dynamis_state` tree is identical to this one (1 GB200 node):
 `test_rank_capacity.py`, `test_sfc_partitioner.py`, `test_kdtree_partitioner.py`, `test_simple_partitioner.py`:
 141 passed. This branch was not built on its own.
+
+## PR H: speed-aware dynamic load balancing
+
+Branch `pr/speed-balance-dlb`, on top of PR F, with `pr/sfc-rank-capacity` (PR G, based on main) merged in.
+Files: new `dynamis/src/dynamis/speed_balance.py`, hooks in `dynamis/src/dynamis/simulator.py`,
+`dynamis/tests/test_speed_balance.py`, `benchmarks/comm/bench_speed_balance.py`. Off by default
+(`SimulatorConfig.speed_balance = None`).
+
+### Problem
+
+The partition balances edges, and it does so to 0.1–0.4 %. The GPUs are not equally fast: measured GEMM throughput
+on healthy GB200 GPUs ranges over about 14 %, and one GPU that runs power-capped slows every kernel by about 8 %.
+All ranks synchronise in every layer, so the step time is set by the slowest rank and the others wait (W=16, 64k
+atoms/GPU, one slow GPU: about 22 ms of a 220 ms step).
+
+### Rules: GROMACS dynamic load balancing (`-dlb auto`), on SFC capacities
+
+The controlled quantity is the per-rank capacity of PR G (GROMACS moves cell boundaries; a space-filling curve
+has one dimension, so a capacity per rank is the whole state).
+
+1. **Load** of a rank in a window (the steps between two repartitions, minus the first `skip_steps`): step time
+   minus the time waited for peers (PR F's counters), summed over the window, minus the largest step (GROMACS drops
+   the slowest step too; here it absorbs neighbour-list rebuilds and re-captures). Per-step data are recorded with
+   CUDA events and enqueued counter copies; nothing is read back before the repartition.
+2. **Turn on** (mode `auto`): performance loss = sum over windows of (max load - mean load) / sum of step time.
+   Checked at window `first_check` (3) and then every `check_on_interval` (100): on if the loss is at least
+   `loss_on` (2 %). The step time before turning on is remembered.
+3. **Update** (every window while on): `imb_r = (load_r - mean) / mean`; `cap_r *= 1 - sc * imb_r` with
+   `sc = relax * min(1, max_change / max|relax * imb|)` (`relax` 0.5, `max_change` 10 %), then clipped to
+   `[min_capacity, max_capacity]` = [0.8, 1.25] with the remaining ranks renormalised. The upper bound is ours
+   (memory headroom of a rank that takes over work); GROMACS has only the lower one.
+4. **Turn off**: every `check_off_interval` (20) windows, if the running average of the step time is above the
+   remembered one, capacities go back to equal. If balancing is found worse twice within `forever_off_checks`
+   checks it stays off.
+
+Mode `on` skips rules 2 and 4 (tests, benchmarks).
+
+### Code
+
+- `SpeedBalancer.begin_step` (every step, no host sync) / `end_window` (reads the events and counters once) /
+  `decide` (pure function of the gathered loads and the current capacities; `test_speed_balance.py` drives it with a
+  rank model, no GPU needed).
+- `Simulator.update_rank_capacity`: before each repartition, `end_window`, one `all_gather` so that every rank
+  takes the same decision from the same numbers, `decide`, `partitioner.set_rank_capacity`.
+- Requires an SFC partitioner (`ValueError` otherwise) and an exchanger with the device-side counters.
+
+### Results
+
+Real slow GPU (node b3-35, GPU 3: 1152–1159 TFLOPS vs 1265–1326 for its neighbours), compiled fused UMA-s, ms/step,
+measured on the development branch:
+
+| W | atoms/GPU | off | auto, converged | change | slow rank's capacity |
+|---|---|---|---|---|---|
+| 4 | 32k | 110.6 | 107.3 | -3.0 % | 0.948 |
+| 4 | 64k | 216.8 | 209.9 | -3.2 % | 0.955 |
+| 16 | 64k | 221 | 210–211 | -4.8 % | |
+| 16 | 32k | 111.5–112 | 107.4–109.8 | about -3 % | |
+
+The busy-time imbalance goes from 5–8 % to about 1 % within 3–5 windows. On equal GPUs the loss stays under 2 %
+and balancing never turns on. What it cannot remove: drift faster than the repartition interval, and the per-segment
+maximum over ranks (the slowest rank changes from layer to layer; about 5 ms of a 210 ms step at W=16).
+
+An emulated slow rank is misleading unless every kernel is slowed in proportion: a sleep in one segment is not
+removed by moving atoms.
+
+### Verification of this branch
+
+1 node, 4 equal GB200, UMA-s 16k atoms, repartition every 20 steps, 120 steps
+(`benchmarks/comm/bench_speed_balance.py`):
+
+| run | ms/step (median per window) | controller |
+|---|---|---|
+| lean, no controller (PR E build) | 14.07–14.20 | |
+| lean, `mode="auto"` | 14.09–14.20 | loss 0.91–0.97 % < 2 %: stays off, capacities 1 |
+| lean, `mode="on"` | 14.15–14.28 | on at the 3rd window; capacities 0.990 0.986 1.007 1.017 after 3 updates |
+| compiled, `mode="on"` | 16.87–17.06 | on at the 3rd window; capacities 0.981 0.988 1.009 1.022 |
+
+- **Tests:** `dynamis/tests/test_speed_balance.py` 10 passed (CPU, and under `torchrun --nproc_per_node=2`);
+  `torchrun --nproc_per_node=2 -m pytest dynamis/tests` (with the LJ fixtures) 78 passed, 17 skipped;
+  partitioner tests 141 passed.
+- **Not re-measured on this branch:** the slow-GPU results above (development branch), and anything at W=16.
