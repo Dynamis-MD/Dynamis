@@ -120,8 +120,11 @@ class Exchanger(ABC):
         self,
         features_to_push: torch.Tensor,
         partition_info: PartitionMessagePassingInfo,
+        slot: int | None = None,
     ) -> torch.Tensor:
-        """Perform the forward feature push operation for a 2D ``[N_local, F]`` tensor."""
+        """Perform the forward feature push operation for a 2D ``[N_local, F]`` tensor. ``slot``: index of this push
+        within the call, for exchangers that receive every push of a call into its own persistent buffer
+        (``feature_push_slot_impl``); others ignore it."""
         if self._is_single_rank():
             return features_to_push
 
@@ -137,7 +140,15 @@ class Exchanger(ABC):
             )
             self.is_ipc_setup = True
 
+        if slot is not None:
+            out = self.feature_push_slot_impl(features_to_push, partition_info, slot)
+            if out is not None:
+                return out
         return self.feature_push_impl(features_to_push, partition_info)
+
+    def feature_push_slot_impl(self, features_to_push, partition_info, slot):
+        """Push received into persistent buffer ``slot``; None = not supported (plain push)."""
+        return None
 
     @torch.compiler.disable
     def feature_push_backward(
@@ -162,6 +173,7 @@ class Exchanger(ABC):
         self,
         features_to_push: torch.Tensor,
         state: DynamisState,
+        slot: int | None = None,
     ) -> torch.Tensor:
         """High-level differentiable halo exchange for 1D, 2D, or ND per-atom tensors.
 
@@ -193,7 +205,7 @@ class Exchanger(ABC):
         if tensor_2d.dtype != torch.float32:
             tensor_2d = tensor_2d.to(torch.float32)
 
-        exchanged_2d = FeaturePushToExchange.apply(tensor_2d, state, self)
+        exchanged_2d = FeaturePushToExchange.apply(tensor_2d, state, self, slot)
 
         if exchanged_2d.dtype != orig_dtype:
             exchanged_2d = exchanged_2d.to(orig_dtype)
@@ -551,6 +563,11 @@ class PaddedGPUDirectExchanger(GPUDirectExchanger):
     padded = True
     HEADROOM = 1.3
     SLACK = 16
+    # > 0: every forward push of a call with slot=k < persistent_slots is received straight into its own persistent
+    # transport slot and returned as a view of it (no new tensor, no ghost gather). Set before setup_exchanger; the
+    # caller must use each slot once per call (one per push) and treat `generation` as part of its graph key (the
+    # views move when the transport buffer is re-allocated).
+    persistent_slots = 0
 
     def __init__(
         self,
@@ -573,14 +590,25 @@ class PaddedGPUDirectExchanger(GPUDirectExchanger):
         super().reset_buffers()
         self._reset_padding()   # the next setup re-sizes the capacity and bumps `generation`
 
+    def _next_n_full(self, n_local, n_ghost):
+        if self.n_full is None or n_local != self._n_local or n_local + n_ghost > self.n_full:
+            return n_local + int(math.ceil(n_ghost * self.HEADROOM)) + self.SLACK
+        return self.n_full
+
     def setup_exchanger(self, feature_dim=None, partition_info=None, device=None, *, max_feature_dim=None) -> None:
+        slots = self.persistent_slots > 0 and partition_info is not None and not self._is_single_rank()
+        if slots:   # every persistent slot must hold n_full rows
+            n_full = self._next_n_full(len(partition_info.partition_indices), int(partition_info.recv_offsets[-1]))
+            self.exchanger.set_x_layout(2 + self.persistent_slots, n_full)
+        alloc0 = self.exchanger.x_alloc_count()
         super().setup_exchanger(feature_dim, partition_info, device, max_feature_dim=max_feature_dim)
         if partition_info is None or self._is_single_rank():
             return
         n_local = len(partition_info.partition_indices)
         n_ghost = int(partition_info.recv_offsets[-1])
-        if self.n_full is None or n_local != self._n_local or n_local + n_ghost > self.n_full:
-            self.n_full = n_local + int(math.ceil(n_ghost * self.HEADROOM)) + self.SLACK
+        n_full = self._next_n_full(n_local, n_ghost)
+        if n_full != self.n_full or slots and self.exchanger.x_alloc_count() != alloc0:
+            self.n_full = n_full
             self._n_local = n_local
             self.generation += 1
         self.n_real = n_local + n_ghost
@@ -605,6 +633,14 @@ class PaddedGPUDirectExchanger(GPUDirectExchanger):
         padded[: self.n_real] = out
         padded[self.n_real:] = out[:1]
         return padded
+
+    def feature_push_slot_impl(self, features_to_push, partition_info, slot):
+        if not (0 <= slot < self.persistent_slots and self.n_full is not None and self.exchanger.replay_safe()):
+            return None
+        self._wire_drift_flags(features_to_push.device)
+        out = self.exchanger.feature_push_forward_slot(features_to_push.contiguous(), self.n_full, 2 + slot)
+        self._capture_flags()
+        return out
 
     def feature_push_backward_impl(self, grad_output, input_feature_shape, partition_info):
         if self.n_full is not None and self.exchanger.replay_safe() and grad_output.shape[0] == self.n_full:

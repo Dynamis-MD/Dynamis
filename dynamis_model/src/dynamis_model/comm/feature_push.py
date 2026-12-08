@@ -22,6 +22,7 @@ class FeaturePushToExchange(Function):
         features_to_push: torch.Tensor,
         state: DynamisState,
         exchanger: Exchanger,
+        slot: int | None = None,
     ) -> torch.Tensor:
         """Implements the forward pass for the feature push operation.
 
@@ -54,14 +55,14 @@ class FeaturePushToExchange(Function):
         t.start("halo_exchange", TimerClass.Comm, Where.Device)
         # the partition info is read when the push runs: a graph replay re-runs it after later halo rebuilds
         received_features = run_eager(
-            lambda x: exchanger.feature_push_forward(x, state.local_partition_info), features_to_push
+            lambda x: exchanger.feature_push_forward(x, state.local_partition_info, slot), features_to_push
         )
         t.stop()
 
         return received_features
 
     @staticmethod
-    def backward(ctx, grad_output) -> Tuple[torch.Tensor, None, None]:
+    def backward(ctx, grad_output) -> Tuple[torch.Tensor, None, None, None]:
         """Implements the backward pass for the feature push operation.
 
         Args:
@@ -92,4 +93,4 @@ class FeaturePushToExchange(Function):
         )
         t.stop()
 
-        return received_features_grad, None, None  # No gradients for state or exchanger
+        return received_features_grad, None, None, None  # No gradients for state, exchanger, slot

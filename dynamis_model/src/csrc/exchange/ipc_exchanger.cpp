@@ -315,6 +315,14 @@ IPCExchanger::~IPCExchanger()
         teardown();
 }
 
+void IPCExchanger::set_x_layout(int64_t x_slots, int64_t min_x_rows)
+{
+    TORCH_CHECK(x_slots >= 2, "x_slots must be >= 2, got ", x_slots);
+    TORCH_CHECK(min_x_rows >= 0, "min_x_rows must be >= 0, got ", min_x_rows);
+    x_slots_ = x_slots;
+    min_x_rows_ = min_x_rows;
+}
+
 void IPCExchanger::set_buffer_growth_factor(double factor)
 {
     TORCH_CHECK(std::isfinite(factor) && factor >= 1.0,
@@ -370,6 +378,7 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
 
     const bool can_reuse = is_setup_ && sync_setup_ && rank_ == rank && world_size_ == world_size &&
             device_id_ == static_cast<int>(device_index) && num_slots_ == 2 &&
+            x_alloc_slots_ == x_slots_ &&
             x_buffer.defined() && grad_recv_buffer.defined();
 
     if (!can_reuse && (is_setup_ || sync_setup_)) {
@@ -416,7 +425,7 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     cpu_send_offsets_ = cpu_send_offsets;
     cpu_recv_offsets_ = cpu_recv_offsets;
 
-    const int64_t x_rows_needed = std::max<int64_t>(1, num_local_ + total_recv_);
+    const int64_t x_rows_needed = std::max<int64_t>({ 1, num_local_ + total_recv_, min_x_rows_ });
     const int64_t grad_rows_needed = std::max<int64_t>(1, total_send_);
 
     const bool realloc_x = !can_reuse || dim_grew || (x_rows_needed > x_cap_rows_);
@@ -438,13 +447,13 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     }
 #endif
 
-    auto compute_cap_rows = [&](int64_t needed, int64_t current_cap) -> int64_t {
+    auto compute_cap_rows = [&](int64_t needed, int64_t current_cap, int64_t slots) -> int64_t {
         int64_t grown = static_cast<int64_t>(
                 std::ceil(static_cast<double>(needed) * buffer_growth_factor_));
         int64_t target = std::max<int64_t>({ needed, grown, dim_grew ? needed : current_cap });
         if (fabric_granularity > 0) {
             // Fill the already-allocated VMM granularity chunk for free.
-            size_t row_bytes = static_cast<size_t>(num_slots_) *
+            size_t row_bytes = static_cast<size_t>(slots) *
                     static_cast<size_t>(max_feature_dim_) * sizeof(float);
             size_t req_bytes = static_cast<size_t>(target) * row_bytes;
             size_t padded =
@@ -468,9 +477,12 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     uint32_t flags = 0;
 
     if (realloc_x) {
-        int64_t new_x_cap = compute_cap_rows(x_rows_needed, x_cap_rows_);
+        int64_t new_x_cap = compute_cap_rows(x_rows_needed, x_cap_rows_, x_slots_);
         torch::Tensor new_x =
-                allocate_ipc_buffer(num_slots_ * new_x_cap, max_feature_dim_, device_index);
+                allocate_ipc_buffer(x_slots_ * new_x_cap, max_feature_dim_, device_index);
+        // allocate_ipc_buffer zeroes the buffer: persistent slots are handed out as activations,
+        // so their padding rows must hold finite values
+        x_alloc_slots_ = x_slots_;
         if (x_buffer.defined()) {
             pending_release_buffers_.push_back(std::move(x_buffer));
         }
@@ -483,7 +495,7 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     }
 
     if (realloc_grad) {
-        int64_t new_grad_cap = compute_cap_rows(grad_rows_needed, grad_cap_rows_);
+        int64_t new_grad_cap = compute_cap_rows(grad_rows_needed, grad_cap_rows_, num_slots_);
         torch::Tensor new_grad =
                 allocate_ipc_buffer(num_slots_ * new_grad_cap, max_feature_dim_, device_index);
         if (grad_recv_buffer.defined()) {
@@ -515,7 +527,7 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     hdr.grad_cap_rows = grad_cap_rows_;
     hdr.handle_size = static_cast<uint64_t>(handle_size);
     hdr.flags = flags;
-    hdr.reserved = 0;
+    hdr.reserved = static_cast<uint32_t>(x_alloc_slots_); // slots of the x buffer (VMM import size)
 
     const size_t ro_bytes = static_cast<size_t>(world_size_ + 1) * sizeof(int64_t);
     const size_t total_meta_bytes =
@@ -549,6 +561,7 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
     std::vector<int64_t> all_num_local(world_size_);
     std::vector<int64_t> all_max_f(world_size_);
     std::vector<int64_t> all_slots(world_size_);
+    std::vector<int64_t> all_x_slots(world_size_);
     std::vector<int64_t> all_x_cap_rows(world_size_);
     std::vector<int64_t> all_grad_cap_rows(world_size_);
     std::vector<uint32_t> all_flags(world_size_, 0);
@@ -578,6 +591,11 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         all_num_local[r] = hdr.num_local;
         all_max_f[r] = hdr.max_feature_dim;
         all_slots[r] = hdr.num_slots;
+        all_x_slots[r] = hdr.reserved > 0 ? static_cast<int64_t>(hdr.reserved) : hdr.num_slots;
+        // a push names the slot of the receiver's x buffer it writes: all ranks need the same layout
+        TORCH_CHECK(all_x_slots[r] == x_alloc_slots_, "IPCExchanger: rank ", r, " has ",
+                    all_x_slots[r], " x slots, this rank ", x_alloc_slots_,
+                    " (set_x_layout / persistent_slots must agree on all ranks)");
         all_x_cap_rows[r] = hdr.x_cap_rows;
         all_grad_cap_rows[r] = hdr.grad_cap_rows;
         all_flags[r] = hdr.flags;
@@ -687,7 +705,7 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
                     unmap_vmm(remote_x_mappings_[r]);
                     opened_x_ptrs_[r] = nullptr;
 
-                    size_t num_bytes_x = static_cast<size_t>(slots_r) *
+                    size_t num_bytes_x = static_cast<size_t>(all_x_slots[r]) *
                             static_cast<size_t>(std::max<int64_t>(1, all_x_cap_rows[r])) *
                             static_cast<size_t>(max_f_r) * sizeof(float);
                     import_vmm(all_x_handles[r], num_bytes_x, "x", remote_x_mappings_[r],

@@ -103,6 +103,16 @@ PYBIND11_MODULE(dynamis_model_impl, m)
                  "Replay-safe push (device-side generation and halo state); n_out pads with copies "
                  "of row 0",
                  py::arg("local_features"), py::arg("n_out") = -1)
+            .def("feature_push_forward_slot",
+                 &dynamis_model::FeatureExchanger::feature_push_forward_slot,
+                 "Replay-safe push received straight into persistent x slot `slot` (>= 2); returns "
+                 "a [n_out, F] view of the slot",
+                 py::arg("local_features"), py::arg("n_out"), py::arg("slot"))
+            .def("set_x_layout", &dynamis_model::FeatureExchanger::set_x_layout,
+                 "x buffer slots (>= 2; 2.. persistent) and minimum rows per slot, applied at the "
+                 "next setup",
+                 py::arg("x_slots"), py::arg("min_x_rows"))
+            .def("x_slots", &dynamis_model::FeatureExchanger::x_slots)
             .def("feature_push_backward_dev",
                  &dynamis_model::FeatureExchanger::feature_push_backward_dev,
                  py::arg("grad_output"))

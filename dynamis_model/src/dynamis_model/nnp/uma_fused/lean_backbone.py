@@ -39,11 +39,12 @@ class LeanLayer:
 class CallCtx:
     """per-call constants shared by the layer Functions (python ints / device tensors; no host syncs)"""
 
-    def __init__(self, n, edge_index, cb, tgt, nat, sys, exchanger=None, part_info=None):
+    def __init__(self, n, edge_index, cb, tgt, nat, sys, exchanger=None, part_info=None, slots=False):
         self.n, self.edge_index = n, edge_index
         self.cb, self.tgt, self.nat = cb, tgt, nat        # balanced channels [cb0, cb1) of the l=0 row
         self.sys = sys                                      # system embedding row [C] (single system)
         self.exchanger, self.part_info = exchanger, part_info
+        self.slots = slots                                  # layer i's push is received in persistent slot i
         self.multi = exchanger is not None and dist.is_initialized() and dist.get_world_size() > 1
 
 
@@ -83,13 +84,14 @@ def _edge_bwd(fb, state, g_n):
 
 class _LayerFn(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x_in, radial, wigner, wigi, L: LeanLayer, cc: CallCtx, balance: bool):
+    def forward(ctx, x_in, radial, wigner, wigi, L: LeanLayer, cc: CallCtx, balance: bool, layer: int):
         n, C = cc.n, 128
         c = _balance_corr(x_in, cc) if balance else None
         cb = cc.cb if balance else (0, 0)
         h, r1 = K.norm_fwd(L.n1, x_in, n, c=c, cb=cb, sys=cc.sys)
         if cc.multi:
-            h_full = cc.exchanger.feature_push_forward(h.view(n, 9 * C), cc.part_info).view(-1, 9, C)
+            h_full = cc.exchanger.feature_push_forward(h.view(n, 9 * C), cc.part_info,
+                                                       layer if cc.slots else None).view(-1, 9, C)
         else:
             h_full = h
         m_out, st = _edge_fwd(L.fb, h_full, cc, wigner, wigi, radial)
@@ -130,7 +132,7 @@ class _LayerFn(torch.autograd.Function):
         gx = K.norm_bwd(L.n1, gh, x_in, r1, n, c=c, cb=cb, res=gm, gx=gm)
         if ctx.balance:
             _balance_bwd(gx, cc)
-        return gx, dr, dw, dwi, None, None, None
+        return gx, dr, dw, dwi, None, None, None, None
 
 
 class _FinalNormFn(torch.autograd.Function):
@@ -233,8 +235,9 @@ def lean_forward(self, data_dict):
         data_dict["natoms"].to(x.dtype).reshape(1)
     cc = CallCtx(n, ei, cb, tgt, nat, sys,
                  exchanger=self._feature_exchanger if multi else None,
-                 part_info=self._distributed_state.local_partition_info if multi else None)
+                 part_info=self._distributed_state.local_partition_info if multi else None,
+                 slots="slot_push" in U._UMA_OPT)
     for i, L in enumerate(lean["layers"]):
-        x = _LayerFn.apply(x, radial[i], wigner, wigi_env, L, cc, i > 0)
+        x = _LayerFn.apply(x, radial[i], wigner, wigi_env, L, cc, i > 0, i)
     out0 = _FinalNormFn.apply(x, lean["final"], cc, True)
     return {"node_embedding": out0.view(n, 1, C), "batch": data_dict["batch"]}

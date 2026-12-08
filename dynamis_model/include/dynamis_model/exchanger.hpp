@@ -105,6 +105,11 @@ public:
     virtual int64_t x_capacity_rows() const { return 0; }
     virtual int64_t grad_capacity_rows() const { return 0; }
     virtual int64_t x_alloc_count() const { return 0; }
+    // x buffer layout: x_slots >= 2 slots (0 / 1 alternate between consecutive pushes; 2.. are
+    // persistent per-push slots, see FeatureExchanger::feature_push_forward_slot), each of at
+    // least min_x_rows rows. Applied at the next prepare_local_metadata.
+    virtual void set_x_layout(int64_t /*x_slots*/, int64_t /*min_x_rows*/) {}
+    virtual int64_t x_slots() const { return 2; }
     virtual int64_t grad_alloc_count() const { return 0; }
     virtual int64_t sync_alloc_count() const { return 0; }
     virtual uint32_t push_count() const { return 0; }
@@ -213,6 +218,8 @@ public:
     int64_t x_capacity_rows() const override { return x_cap_rows_; }
     int64_t grad_capacity_rows() const override { return grad_cap_rows_; }
     int64_t x_alloc_count() const override { return x_alloc_count_; }
+    void set_x_layout(int64_t x_slots, int64_t min_x_rows) override;
+    int64_t x_slots() const override { return x_alloc_slots_; }
     int64_t grad_alloc_count() const override { return grad_alloc_count_; }
     int64_t sync_alloc_count() const override { return sync_alloc_count_; }
     uint32_t push_count() const override { return call_counter_; }
@@ -239,6 +246,9 @@ private:
     int64_t grad_cap_rows_ = 0;
     double buffer_growth_factor_ = 1.25;
     int64_t x_alloc_count_ = 0;
+    int64_t x_slots_ = 2;       // requested x slots (set_x_layout)
+    int64_t x_alloc_slots_ = 2; // slots of the current x buffer
+    int64_t min_x_rows_ = 0;
     int64_t grad_alloc_count_ = 0;
     int64_t sync_alloc_count_ = 0;
     int device_id_ = 0;
@@ -351,6 +361,21 @@ public:
     // counter + cuStreamWaitValue32).
     torch::Tensor feature_push_forward_dev(const torch::Tensor &local_features, int64_t n_out = -1);
     torch::Tensor feature_push_backward_dev(const torch::Tensor &grad_output);
+    // Same push, received straight into persistent x slot `slot` (>= 2, < x_slots): returns a
+    // [n_out, F] view of that slot (local rows copied in, ghost rows written there by the peers;
+    // padding rows keep whatever finite values they hold, the slot is zeroed at allocation) instead
+    // of a new tensor + ghost gather. The view stays valid until the same slot is pushed again
+    // (every rank runs the same push sequence, so a peer re-writes slot k only after this rank has
+    // passed a later handshake), i.e. use one slot per push of a call. Its address changes only
+    // when the x buffer is re-allocated (x_alloc_count()).
+    torch::Tensor feature_push_forward_slot(const torch::Tensor &local_features, int64_t n_out,
+                                            int64_t slot);
+    void set_x_layout(int64_t x_slots, int64_t min_x_rows)
+    {
+        TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
+        backend_->set_x_layout(x_slots, min_x_rows);
+    }
+    int64_t x_slots() const { return backend_ ? backend_->x_slots() : 2; }
     bool replay_safe() const { return dev_sync_ && dev_meta_ready_; }
     void refresh_dev_meta();
 
@@ -436,7 +461,7 @@ private:
             nullptr; // allocated once, never moves (address baked into CUDA graphs)
 
     torch::Tensor send_local_indices_;
-    torch::Tensor x_buffer_;         // [num_slots_ * max(1, N_local + N_ghost), max_feature_dim_]
+    torch::Tensor x_buffer_;         // [x_slots * x_capacity_rows, max_feature_dim_]
     torch::Tensor grad_recv_buffer_; // [num_slots_ * max(1, total_send), max_feature_dim_]
 };
 

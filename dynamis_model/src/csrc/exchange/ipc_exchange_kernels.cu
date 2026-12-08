@@ -265,13 +265,16 @@ __device__ __forceinline__ uint32_t ld_vol(const uint32_t *p)
     return *reinterpret_cast<const volatile uint32_t *>(p);
 }
 
+// slot_override >= 0: a persistent slot (FeatureExchanger::feature_push_forward_slot) instead of
+// the alternating one
 __global__ void dev_push_fwd_kernel(const float *__restrict__ x, const DevPushMeta *__restrict__ m,
-                                    int64_t F)
+                                    int64_t F, int64_t slot_override)
 {
     const int64_t total = m->total_send;
     if (total == 0)
         return;
-    const int64_t slot = (ld_vol(m->my_counter) + 1u) & 1u;
+    const int64_t slot =
+            slot_override >= 0 ? slot_override : (ld_vol(m->my_counter) + 1u) & 1u;
     const int64_t W = m->world_size;
     const int lane = threadIdx.x & 31;
     const int64_t nwarps = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
@@ -402,11 +405,11 @@ __global__ void dev_index_add_kernel(float *__restrict__ gin, const DevPushMeta 
 }
 
 void launch_dev_push(bool forward, const float *src, const DevPushMeta *m, int64_t F,
-                     int64_t rows_cap, cudaStream_t stream)
+                     int64_t rows_cap, cudaStream_t stream, int64_t slot)
 {
     const int blocks = row_kernel_blocks(std::max<int64_t>(rows_cap, 1));
     if (forward)
-        dev_push_fwd_kernel<<<blocks, 256, 0, stream>>>(src, m, F);
+        dev_push_fwd_kernel<<<blocks, 256, 0, stream>>>(src, m, F, slot);
     else
         dev_push_bwd_kernel<<<blocks, 256, 0, stream>>>(src, m, F);
     auto err = cudaGetLastError();

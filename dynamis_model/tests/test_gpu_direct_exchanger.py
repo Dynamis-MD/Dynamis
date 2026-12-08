@@ -762,6 +762,68 @@ def test_gpu_direct_exchanger_counter_reset_2gpu():
         assert r["sync_alloc_count"] == 2
 
 
+def _worker_persistent_slots(rank, world_size, result_dict):
+    """Worker: PaddedGPUDirectExchanger.persistent_slots, two pushes per call, three calls."""
+    from dynamis_model.comm.exchanger import PaddedGPUDirectExchanger
+
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+    dist.init_process_group("nccl", init_method="tcp://127.0.0.1:29500", rank=rank, world_size=world_size)
+
+    F = 16
+    n_local = N_LOCAL[rank]
+    info = _build_partition_info(rank, world_size, device)
+    recv_idx = [1, 3, 5, 7, 9, 11] if rank == 0 else [0, 2, 4, 6, 8]  # the peer's atoms received here
+    peer = 1 - rank
+
+    def feats(r, n, tag):  # atom i of rank r: r * 1000 + i + tag
+        return (torch.arange(n, dtype=torch.float32, device=device) + r * 1000.0 + tag).view(n, 1).repeat(1, F)
+
+    exchanger = PaddedGPUDirectExchanger(max_feature_dim=F)
+    exchanger.persistent_slots = 2
+    exchanger.setup_exchanger(F, info, device)
+    in_slots = exchanger.replay_safe  # host-sync mode: slot pushes fall back to the plain push
+
+    ok, ptrs = True, None
+    for call in range(3):
+        tags = [100.0 * call + 10.0 * j for j in range(2)]
+        outs = [exchanger.feature_push_forward(feats(rank, n_local, t), info, j) for j, t in enumerate(tags)]
+        torch.cuda.synchronize()
+        for out, t in zip(outs, tags):  # checked after both pushes: push 1 must leave slot 0 intact
+            ok &= out.shape == (exchanger.n_full, F) and bool(torch.isfinite(out).all())
+            ok &= torch.equal(out[:n_local], feats(rank, n_local, t))
+            ok &= torch.equal(out[n_local:n_local + len(recv_idx)], feats(peer, N_LOCAL[peer], t)[recv_idx])
+        if in_slots:
+            ok &= outs[0].data_ptr() != outs[1].data_ptr()
+            ok &= ptrs is None or ptrs == [o.data_ptr() for o in outs]  # a slot keeps its address
+            ptrs = [o.data_ptr() for o in outs]
+
+    grad = exchanger.feature_push_backward(
+        torch.ones(exchanger.n_full, F, dtype=torch.float32, device=device), [n_local, F], info)
+    torch.cuda.synchronize()
+    expected = torch.ones(n_local, F, dtype=torch.float32, device=device)
+    expected[info.send_local_indices] = 2.0
+    grad_ok = torch.equal(grad, expected)
+
+    del outs
+    exchanger.exchanger.teardown()
+    dist.destroy_process_group()
+    result_dict[rank] = {"ok": bool(ok), "grad_ok": grad_ok, "in_slots": bool(in_slots)}
+
+
+def test_padded_exchanger_persistent_slots_2gpu():
+    """Pushes received into persistent slots return the plain push's values and stay valid for the whole call."""
+    world_size = 2
+    mp.set_start_method("spawn", force=True)
+    result_dict = mp.Manager().dict()
+    mp.spawn(_worker_persistent_slots, args=(world_size, result_dict), nprocs=world_size, join=True)
+    for rank in range(world_size):
+        r = result_dict[rank]
+        assert r["ok"], f"Rank {rank}: slot push values / addresses wrong"
+        assert r["grad_ok"], f"Rank {rank}: backward after slot pushes wrong"
+        assert r["in_slots"] == (os.environ.get("DYNAMIS_PUSH_SYNC") != "host")
+
+
 def test_gpu_direct_exchanger_growth_factor_env_var(monkeypatch):
     """DYNAMIS_EXCHANGER_BUFFER_GROWTH_FACTOR configures default buffer growth factor."""
     monkeypatch.setenv("DYNAMIS_EXCHANGER_BUFFER_GROWTH_FACTOR", "1.75")

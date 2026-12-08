@@ -63,8 +63,13 @@ _FC_SCATTER_TARGET = "scatter_target" in _inspect.signature(_eSCNMD_Block.forwar
 #   skip_last_push     no halo push after the last layer (the energy head reads node_embedding[:num_local] only)
 #   type_cache         push the atom types once per halo (they change only with initialize_buffers)
 #   direct_force_pull  ghost forces -> owners with one feature_push_backward instead of a dummy push + autograd
+#   push_norm          push h = norm_1(x) (+ system embedding) at the start of every layer instead of x after it:
+#                      ghost rows are only edge sources, so the receiver needs no x and no norm_1 over ghost rows
+#                      (and the blocks carry the owned rows only: no concatenation with stale ghost rows)
+#   slot_push          (padded device-sync exchanger) every push of a call is received straight into its own
+#                      persistent transport slot and used in place (no new tensor + ghost gather per push)
 _UMA_OPT = frozenset(x for x in _os.environ.get(
-    "DYNAMIS_UMA_OPT", "skip_last_push,type_cache,direct_force_pull").split(",") if x)
+    "DYNAMIS_UMA_OPT", "skip_last_push,type_cache,direct_force_pull,push_norm,slot_push").split(",") if x)
 
 
 def _needs_exchange() -> bool:
@@ -91,6 +96,22 @@ def _block_local_atomwise(blk, x, n_local, x_edge, edge_index, wigner, wigner_in
     xl = m[:n_local] + x_res[:n_local]
     xl = xl + blk.atom_wise(blk.norm_2(xl))
     return torch.cat([xl, x_res[n_local:]], 0)
+
+
+def _block_push_norm(blk, x_local, push, x_edge, edge_index, wigner, wigner_inv_envelope, total_atoms,
+                     sys_node_embedding=None, **offset_kw):
+    """eSCNMD_Block.forward on the owned rows x_local only (push_norm): the owner computes h = norm_1(x) (+ system
+    embedding) for its rows and pushes h; the ghost rows of h_full = push(h) are the only ghost data the block reads
+    (edge sources). Same values as _block_local_atomwise (norm_1 and the embedding add are per row)."""
+    n = x_local.shape[0]
+    h = blk.norm_1(x_local)
+    if sys_node_embedding is not None:
+        h[:, 0, :] = h[:, 0, :] + sys_node_embedding[:n]
+    h_full = push(h)
+    m = blk.edge_wise(h_full, x_edge, edge_index, wigner, wigner_inv_envelope,
+                      total_atoms_across_gp_ranks=total_atoms, **offset_kw)
+    xl = m[:n] + x_local
+    return xl + blk.atom_wise(blk.norm_2(xl))
 
 
 def balance_channels_batched(
@@ -512,9 +533,21 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
                     wigner_inv_envelope,
                     data_dict["gp_node_offset"],
                 )
-            if self._feature_exchanger is not None and _needs_exchange():
+            push_norm = (
+                "push_norm" in _UMA_OPT
+                and self._feature_exchanger is not None
+                and _needs_exchange()
+                and isinstance(self.num_local, int)
+                and 0 < self.num_local < x_message.shape[0]
+                and not getattr(self, "enable_overlap", False)
+            )
+            # persistent receive slots: one per push of the call (padded device-sync exchanger, see slot_push)
+            slot_of = (lambda k: k) if "slot_push" in _UMA_OPT else (lambda k: None)
+            if push_norm:
+                x_message = x_message[: self.num_local]   # ghost rows come as norm_1 output at every layer
+            elif self._feature_exchanger is not None and _needs_exchange():
                 x_message = self._feature_exchanger.push(
-                    x_message[: self.num_local], self._distributed_state
+                    x_message[: self.num_local], self._distributed_state, slot=slot_of(0)
                 )
         if self.profiler:
             self.profiler.stop("edge_embedding")
@@ -689,7 +722,20 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
                     and isinstance(self.num_local, int)
                     and 0 < self.num_local < x_message.shape[0]
                 )
-                if local_rows:   # node-side work on owned rows only (ghost rows are overwritten by the exchange)
+                if push_norm:
+                    x_message = _block_push_norm(
+                        self.blocks[i],
+                        x_message,
+                        lambda h, _i=i: self._feature_exchanger.push(h, self._distributed_state, slot=slot_of(_i)),
+                        local_x_edge_per_layer[i],
+                        local_edge_index,
+                        local_wigner,
+                        local_wigner_inv_envelope,
+                        data_dict["atomic_numbers_full"].shape[0],
+                        sys_node_embedding=sys_node_embedding,
+                        **offset_kw,
+                    )
+                elif local_rows:   # node-side work on owned rows only (ghost rows are overwritten by the exchange)
                     x_message = _block_local_atomwise(
                         self.blocks[i],
                         x_message,
@@ -731,9 +777,9 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
             # after the last layer the ghost rows are never read (energy head: node_embedding[:num_local]; the final
             # norm is per row) -> no push, and no backward push either
             last = i == self.num_layers - 1 and "skip_last_push" in _UMA_OPT
-            if self._feature_exchanger is not None and _needs_exchange() and not last:
+            if self._feature_exchanger is not None and _needs_exchange() and not last and not push_norm:
                 x_message = self._feature_exchanger.push(
-                    x_message[:_local_count_for_exchange], self._distributed_state
+                    x_message[:_local_count_for_exchange], self._distributed_state, slot=slot_of(i + 1)
                 )
             if self.profiler:
                 self.profiler.stop(f"feature_exchange_{i}")
@@ -1120,6 +1166,13 @@ class UMAModel(DynamisModel):
             self._pad_halo_pending = False
             if dist.get_world_size() > 1:
                 self.exchanger = _default_exchanger(True, True, True)(max_feature_dim=self.max_feature_dim)
+        if ("slot_push" in _UMA_OPT and getattr(self.exchanger, "padded", False)
+                and _os.environ.get("DYNAMIS_PUSH_SYNC") != "host" and _os.environ.get("DYNAMIS_UMA_PIECEWISE") != "1"):
+            # (slots need the device-sync push inside one whole-call graph; otherwise keep the two-slot buffer)
+            # one persistent receive slot per push of a call: num_layers (push_norm: one per layer; else the
+            # embedding push + one after every layer but the last), + 1 if the last layer pushes too
+            self.exchanger.persistent_slots = self.main_model.backbone.num_layers + (
+                0 if {"push_norm", "skip_last_push"} & _UMA_OPT else 1)
         self.exchanger.setup_exchanger(
             feature_dim=self.max_feature_dim,
             partition_info=partition_info,

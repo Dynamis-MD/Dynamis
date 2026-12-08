@@ -14,6 +14,8 @@ integer-valued floats (global atom id + a per-call / per-column offset), so ever
   3. halo rebuild without re-capture: both exchangers re-set up on a re-partitioned halo of the same system (other
      partitioner seed via positions jitter -> other ghosts, same row capacity if it fits), the SAME graph replayed
      again == REF (DevPushMeta refreshed in place). Skipped (reported) when the new halo needs another n_full.
+  3b. persistent slots (PaddedGPUDirectExchanger.persistent_slots): push k received straight into slot k == REF, an
+     earlier slot stays intact when a later one is pushed, and a slot keeps its address from call to call.
   4. timing: graph replay of [fwd + bwd] vs the same eager on DEV and on REF.
 Prints PASS / FAIL per rank.
 """
@@ -167,6 +169,29 @@ def main():
         assert dx.n_full == n_full0
         run_phase("halo0-again", graph, sx, sy, sg)
         phase3 = "halo1 had other sizes -> re-setup on halo 0, same graph"
+
+    # 3b. persistent receive slots
+    px = PaddedGPUDirectExchanger(max_feature_dim=F)
+    px.persistent_slots = 2
+    px.setup_exchanger(F, info, dev)
+    gid = info.partition_indices.to(dev).float()
+    ptrs = None
+    for k in range(3):
+        xs = [inputs(200 + 2 * k + j, n_local, gid) for j in range(2)]
+        ys = [px.feature_push_forward(xs[j], info, j) for j in range(2)]
+        for j in range(2):      # after both pushes: slot 0 must not have been touched by push 1
+            ry = ref.feature_push_forward(xs[j], info)
+            check(f"slot {j} fwd k={k}", ys[j][:ry.shape[0]], ry)
+            if ys[j].shape[0] != px.n_full:
+                fails.append(f"slot {j}: {ys[j].shape[0]} rows, n_full {px.n_full}")
+        if ptrs is not None and ptrs != [y.data_ptr() for y in ys]:
+            fails.append("slot addresses changed between calls")
+        ptrs = [y.data_ptr() for y in ys]
+    if ptrs[0] == ptrs[1]:
+        fails.append("slots 0 and 1 share an address")
+    del ys
+    px.reset_buffers()
+    dist.barrier()
 
     # 4. timing
     def t(fn, n=200):

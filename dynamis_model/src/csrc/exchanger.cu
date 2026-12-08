@@ -11,7 +11,7 @@ namespace dynamis_model
 {
 
 void launch_dev_push(bool forward, const float *src, const DevPushMeta *m, int64_t F,
-                     int64_t rows_cap, cudaStream_t stream);
+                     int64_t rows_cap, cudaStream_t stream, int64_t slot = -1);
 void launch_dev_sync(const DevPushMeta *m, int64_t world_size, cudaStream_t stream);
 void launch_dev_gather_ghosts(float *out, const float *row0, const DevPushMeta *m,
                               int64_t num_local, int64_t n_out, int64_t F, cudaStream_t stream);
@@ -95,7 +95,9 @@ void FeatureExchanger::refresh_dev_meta()
     DevPushMeta h{ };
     ipc->fill_dev_meta(h);
     h.x_buf = x_buffer_.data_ptr<float>();
-    h.x_slot_stride = (x_buffer_.size(0) / num_slots_) * x_buffer_.size(1);
+    const int64_t x_rows = ipc->x_capacity_rows() > 0 ? ipc->x_capacity_rows()
+                                                       : x_buffer_.size(0) / num_slots_;
+    h.x_slot_stride = x_rows * x_buffer_.size(1);
     h.g_buf = grad_recv_buffer_.data_ptr<float>();
     h.g_slot_stride = (grad_recv_buffer_.size(0) / num_slots_) * grad_recv_buffer_.size(1);
     if (dev_meta_ == nullptr) {
@@ -139,6 +141,47 @@ torch::Tensor FeatureExchanger::feature_push_forward_dev(const torch::Tensor &lo
                              n_out, F, stream);
     ipc->note_device_push();
     return out;
+}
+
+torch::Tensor FeatureExchanger::feature_push_forward_slot(const torch::Tensor &local_features,
+                                                          int64_t n_out, int64_t slot)
+{
+    TORCH_CHECK(replay_safe(), "FeatureExchanger: device-sync push not set up");
+    auto *ipc = static_cast<IPCExchanger *>(backend_.get());
+    TORCH_CHECK(slot >= 2 && slot < ipc->x_slots(), "persistent slot ", slot, " not in [2, ",
+                ipc->x_slots(), ")");
+    TORCH_CHECK(local_features.dim() == 2 && local_features.size(0) == num_local_ &&
+                        local_features.scalar_type() == torch::kFloat && local_features.is_cuda(),
+                "local_features must be float32 CUDA [num_local=", num_local_, ", F], got ",
+                local_features.sizes());
+    const int64_t F = local_features.size(1);
+    TORCH_CHECK(F > 0 && F <= max_feature_dim_, "feature_dim ", F, " not in [1, ", max_feature_dim_,
+                "]");
+    if (n_out < 0)
+        n_out = num_local_ + total_recv_;
+    TORCH_CHECK(n_out >= num_local_ + total_recv_, "n_out (", n_out, ") < num_local + total_recv (",
+                num_local_ + total_recv_, ")");
+    const int64_t cap = ipc->x_capacity_rows();
+    TORCH_CHECK(n_out <= cap, "n_out (", n_out, ") exceeds the x slot capacity (", cap,
+                "): set_x_layout(min_x_rows) before setup");
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(local_features.device().index()).stream();
+    // rows are dense with stride F inside a slot (the peers' push kernels write ghost j at row
+    // num_local + j)
+    // A tensor of its own over the slot's memory, not a view of x_buffer_: views share the base's
+    // autograd version counter, so writing slot k would invalidate the slots of earlier pushes
+    // saved for backward. The deleter holds x_buffer_'s storage alive.
+    float *slot_ptr = x_buffer_.data_ptr<float>() + slot * cap * x_buffer_.size(1);
+    auto view = torch::from_blob(
+            slot_ptr, { n_out, F }, [keep = x_buffer_](void *) mutable { keep.reset(); },
+            x_buffer_.options());
+    auto x = local_features.contiguous();
+    if (num_local_ > 0)
+        view.narrow(0, 0, num_local_).copy_(x);
+    launch_dev_push(true, x.data_ptr<float>(), dev_meta_, F, ipc->grad_capacity_rows(), stream,
+                    slot);
+    launch_dev_sync(dev_meta_, world_size_, stream);
+    ipc->note_device_push();
+    return view;
 }
 
 torch::Tensor FeatureExchanger::feature_push_backward_dev(const torch::Tensor &grad_output)
@@ -197,7 +240,9 @@ torch::Tensor FeatureExchanger::feature_push_forward(const torch::Tensor &local_
         local_features.device().index()).stream();
 
     int64_t slot = (num_slots_ > 1) ? backend_->next_slot() : 0;
-    int64_t x_rows_per_slot = x_buffer_.size(0) / num_slots_;
+    // backends without a capacity (manually set-up buffers): the buffer holds num_slots_ equal slots
+    int64_t x_rows_per_slot = backend_->x_capacity_rows() > 0 ? backend_->x_capacity_rows()
+                                                              : x_buffer_.size(0) / num_slots_;
     int64_t total_atoms = N_local + total_recv_;
     TORCH_CHECK(total_atoms <= x_rows_per_slot,
                 "FeatureExchanger: active atom count (", total_atoms,
