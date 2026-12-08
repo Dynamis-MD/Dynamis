@@ -104,6 +104,8 @@ static PartitionMessagePassingInfo do_partition(const MolecularInfo &state,
 PartitionMessagePassingInfo KDTreePartitioner::partition(const MolecularInfo &state,
                                                          const DistEnvironment &env)
 {
+    TORCH_CHECK(capacity_prefix(env.world_size).empty(),
+                "rank capacities (speed-aware partitioning) are only supported by SFCPartitioner");
 
     Timer t;
     t.start("partition", TimerClass::Compute,
@@ -126,6 +128,9 @@ PartitionMessagePassingInfo KDTreePartitioner::partition(const MolecularInfo &st
                                                          const DistEnvironment &env,
                                                          const SimulationConfig &config)
 {
+    TORCH_CHECK(capacity_prefix(env.world_size).empty(),
+                "rank capacities (speed-aware partitioning) are only supported by SFCPartitioner");
+
     // Mode 3 always operates on CUDA tensors (radius_graph_pbc requires it).
     Timer t;
     t.start("partition", TimerClass::Compute, Where::Device);

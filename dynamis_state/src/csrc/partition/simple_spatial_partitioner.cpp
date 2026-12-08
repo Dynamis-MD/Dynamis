@@ -6,6 +6,8 @@ namespace dynamis_state {
 PartitionMessagePassingInfo SimpleSpatialPartitioner::partition(const MolecularInfo &state,
                                                                 const DistEnvironment &env)
 {
+    TORCH_CHECK(capacity_prefix(env.world_size).empty(),
+                "rank capacities (speed-aware partitioning) are only supported by SFCPartitioner");
     Timer t;
     t.start("partition", TimerClass::Compute,
             state.atom_positions.is_cuda() ? Where::Device : Where::Host);
