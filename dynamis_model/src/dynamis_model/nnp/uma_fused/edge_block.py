@@ -269,6 +269,16 @@ def _fwd_body(blk, gs):
     return out, sz, sg
 
 
+def hbuf_for(blk, edge_index, N):
+    """lean path: the block's fixed-address radial buffer h [Ep, 128] at the current capacity, so the fused radial MLP
+    writes its rows [0, E) in place (no copy in _fwd); the rows behind keep their content, as with the copy"""
+    cs = _cap_topology(blk.device, edge_index, N, blk.n_headroom)
+    n = cs["topo"].d["slot"].numel()
+    if blk._hbuf is None or blk._hbuf.shape[0] != n:
+        blk._hbuf = torch.zeros(n, 128, device=blk.device, dtype=torch.float32)
+    return blk._hbuf
+
+
 def _fwd(blk, x, edge_index, wigner, wigner_inv_env, h):
     dev = blk.device
     N, E = x.shape[0], edge_index.shape[1]
@@ -290,7 +300,8 @@ def _fwd(blk, x, edge_index, wigner, wigner_inv_env, h):
     n = gs["r"].shape[0]     # K0r reads h at a fixed address
     if blk._hbuf is None or blk._hbuf.shape[0] != n:
         blk._hbuf = torch.zeros(n, 128, device=dev, dtype=torch.float32)
-    blk._hbuf[:h.shape[0]].copy_(h.detach())
+    if h.data_ptr() != blk._hbuf.data_ptr():     # lean path: the radial MLP wrote h into the buffer (hbuf_for)
+        blk._hbuf[:h.shape[0]].copy_(h.detach())
     if torch.cuda.is_current_stream_capturing():
         out, sz, sg = _fwd_body(blk, gs)     # outer capture: record the kernels directly
     else:
@@ -352,7 +363,10 @@ def _bwd_body(blk, gs, sz, sg, num_out):
 
 def _bwd(blk, state, dOut):
     gs, N, E = state["gs"], state["N"], state["E"]
-    gs["dout"][:N].copy_(dOut)
+    # dOut may cover only the first rows (lean path: owned targets). The rows behind keep their content and are not
+    # used: every edge of that path targets an owned atom (UMAModel drops ghost-target edges)
+    if dOut.data_ptr() != gs["dout"].data_ptr():     # lean path: the norm backward wrote it in place
+        gs["dout"][:dOut.shape[0]].copy_(dOut)
     sz, sg = state["save"]
     Ec = gs["d"].shape[0]     # per-edge outputs at capacity rows (>= E_cap); views [:E] returned
     if torch.cuda.is_current_stream_capturing():

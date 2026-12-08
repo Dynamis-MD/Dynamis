@@ -342,6 +342,9 @@ class DistributedESCNMDBackbone(eSCNMDMoeBackbone):
         return x_message_prime
 
     def forward(self, data_dict):
+        if getattr(self, "_lean", None) is not None:   # fused path without torch.compile (uma_fused/lean_backbone)
+            from dynamis_model.nnp.uma_fused.lean_backbone import lean_forward
+            return lean_forward(self, data_dict)
         # Pre-computation (same as original)
         data_dict["atomic_numbers"] = data_dict["atomic_numbers"].long()
         data_dict["atomic_numbers_full"] = data_dict["atomic_numbers"]
@@ -1179,6 +1182,10 @@ class UMAModel(DynamisModel):
 
             enable_fused(self.predictor.model.module.backbone, fp16_parts=self.fp16_parts,
                          n_headroom=_node_headroom(self.exchanger))
+            if not self.predictor.inference_settings.compile:
+                # no torch.compile: the lean forward (explicit per-layer autograd Functions, Triton node kernels)
+                from dynamis_model.nnp.uma_fused.lean_backbone import enable_lean
+                enable_lean(self.predictor.model.module.backbone)
             self._fused_applied = True
 
         # Handle single-atom systems (natoms==1 and pbc all False)
@@ -1370,7 +1377,9 @@ class UMAModel(DynamisModel):
                     )
                     if real_rows is not None:
                         edge_index = real_rows[edge_index]   # local rows map to themselves -> target grouping kept
-            prefiltered = self.fused_graph and num_local < num_atoms
+            # the lean path (fused, no torch.compile) reads edges of owned targets only, with or without a graph
+            lean = self.fused and not self.predictor.inference_settings.compile
+            prefiltered = (self.fused_graph or lean) and num_local < num_atoms
             if prefiltered and not use_skin:
                 # drop ghost-target edges here (eager, outside any CUDA graph) instead of the backbone's boolean mask
                 # (nonzero = host sync, not capturable); the backbone then skips its filter ("edges_local_only")
@@ -1430,6 +1439,9 @@ class UMAModel(DynamisModel):
                     multi_rank = distributed_state.dist_env.world_size > 1
                     piecewise = multi_rank and (_os.environ.get("DYNAMIS_UMA_PIECEWISE") == "1"
                                                 or not getattr(self.exchanger, "replay_safe", False))
+                    if piecewise and not self.predictor.inference_settings.compile:
+                        raise RuntimeError("the lean (compile=False) fused path pushes inside its layer Functions: "
+                                           "it needs a replay-safe exchanger (one whole-call graph), not piecewise")
                     self._graphed = graphed_uma_call(self, pad=self.graph_edge_pad, piecewise=piecewise)
                 self._graphed.prepadded = skin_cap if use_skin else None
                 out = self._graphed(data)   # graph-owned outputs: the products below are fresh tensors
