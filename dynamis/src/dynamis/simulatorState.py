@@ -167,50 +167,40 @@ class SimState:
         self,
         paritioner: Optional[ABSTRACT_PARTITIONERS] = None,
         comm_backend: Union[Literal["nccl"], Literal["gloo"]] = "nccl",
-    ) -> None:
+        carry: Optional[torch.Tensor] = None,
+    ) -> Optional[torch.Tensor]:
+        """Gather the current positions and velocities, repartition, rebuild the halo.
+
+        ``carry`` ([num_local, C], optional) is a per-atom tensor in the current local
+        order, e.g. the integrator's forces at the current positions; it is returned
+        in the new local order, so it need not be recomputed."""
         dist_env = self.dist_env
         partition_info = self._state.local_partition_info
-
-        local_indices = (
-            partition_info.partition_indices
-        )  # [num_local] — global atom IDs
-        local_positions = (
-            self._state.local_molecular_info.atom_positions
-        )  # [num_local, 3]
-        local_velocities = (
-            self._state.local_molecular_info.atom_velocities
-        )  # [num_local, 3]
-
+        local = self._state.local_molecular_info
         global_mol_info = self._state.global_molecular_info
+        cols = [local.atom_positions.detach(), local.atom_velocities.detach()]
+        if carry is not None:
+            cols.append(carry.detach().to(cols[0].dtype))
+        local_rows = torch.cat(cols, dim=1)  # [num_local, 6 (+ C)]
 
         if self.world_size == 1:
-            # No communication needed; update global info in place.
-            global_mol_info.atom_positions[local_indices] = local_positions
-            global_mol_info.atom_velocities[local_indices] = local_velocities
+            full = local_rows.new_empty((global_mol_info.atom_positions.shape[0], local_rows.shape[1]))
+            full[partition_info.partition_indices] = local_rows
         else:
-            # Collect (indices, positions, velocities) from every rank.
-            local_data = {
-                "indices": local_indices,
-                "positions": local_positions,
-                "velocities": local_velocities,
-            }
+            # Padded tensor all-gather (no pickling): ownership gives every row's place.
+            if self._gather_layout is None:
+                self._gather_layout = self._make_gather_layout(partition_info)
+            counts, m, order, rows = self._gather_layout
             com_device = self.device if comm_backend == "nccl" else torch.device("cpu")
-            local_data = {k: v.to(com_device) for k, v in local_data.items()}
-            gathered = [None] * self.world_size
-            dist.all_gather_object(gathered, local_data)
-
-            assert all(
-                [g is not None for g in gathered]
-            ), "Gather failed: some ranks did not contribute data."
-
-            all_indices = torch.cat([g["indices"].to(self.device) for g in gathered])  # type: ignore # [N]
-            all_positions = torch.cat([g["positions"].to(self.device) for g in gathered])  # type: ignore  # [N, 3]
-            all_velocities = torch.cat([g["velocities"].to(self.device) for g in gathered])  # type: ignore  # [N, 3]
-
-            # Restore canonical atom order (0 … N-1).
-            sort_order = torch.argsort(all_indices)
-            global_mol_info.atom_positions = all_positions[sort_order].to(self.device)
-            global_mol_info.atom_velocities = all_velocities[sort_order].to(self.device)
+            buf = local_rows.new_zeros((m, local_rows.shape[1]), device=com_device)
+            buf[: counts[self.global_rank]] = local_rows
+            parts = [torch.empty_like(buf) for _ in range(self.world_size)]
+            dist.all_gather(parts, buf)
+            gathered = torch.cat(parts).to(self.device)
+            full = local_rows.new_empty((order.shape[0], local_rows.shape[1]))
+            full[order] = gathered[rows]
+        global_mol_info.atom_positions = full[:, 0:3].contiguous()
+        global_mol_info.atom_velocities = full[:, 3:6].contiguous()
 
         self.partitioner = paritioner if paritioner is not None else self.partitioner
         # Re-partition on the updated positions and rebuild halo maps.
@@ -230,6 +220,9 @@ class SimState:
             partition_info=new_partition_info, molecular_system=global_mol_info
         )
         self.snapshot_reference_positions()
+        if carry is None:
+            return None
+        return full[new_partition_info.partition_indices, 6:].to(carry.dtype)
 
     def sync_positions_and_rebuild_halo(self) -> None:
         """Halo-only rebuild: refresh the ghost lists without repartitioning.

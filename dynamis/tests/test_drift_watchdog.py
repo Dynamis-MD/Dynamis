@@ -23,6 +23,7 @@ from dynamis.simulatorState import DRIFT_BREACH, DRIFT_TRIP
 from dynamis_integrator.verlet import Verlet
 from dynamis_model.comm import drift_flags
 from dynamis_model.empirical.lj_potential_model import LennardJonesPotentialModel
+from dynamis_state import SFCCurveType, SFCPartitioner
 
 from .conftest import _make_env, _make_global_state
 
@@ -215,6 +216,24 @@ def test_rebuild_halo_keeps_partition_and_state(make_simulator):
     sim.step()  # the rebuilt exchangers work
 
 
+def test_repartition_carries_forces_in_new_local_order(make_simulator):
+    """A repartition hands the integrator's forces over in the new local order instead
+    of dropping them: they equal a fresh model call on the new partition."""
+    sim = make_simulator(threshold=SMALL)
+    for _ in range(5):
+        sim.step()
+    assert sim.integrator.prev_forces is not None
+    before = sim.state.local_partition_info.partition_indices.clone()
+    # a different partitioner, so the local atom set and order really change
+    sim.state.partitioner = SFCPartitioner(curve_type=SFCCurveType.Hilbert)
+    sim.sync_and_repartition()
+    assert not torch.equal(sim.state.local_partition_info.partition_indices, before)
+    carried = sim.integrator.prev_forces
+    assert carried is not None
+    _, fresh = sim.model(sim.state._state)
+    torch.testing.assert_close(carried, fresh, rtol=1e-5, atol=1e-6)
+
+
 def test_run_rebuilds_halo_on_trip_and_repartitions_on_schedule(make_simulator):
     sim = make_simulator(threshold=SMALL)
     sim.config.rebalance_interval = 40
@@ -233,7 +252,7 @@ def test_run_rebuilds_halo_on_trip_and_repartitions_on_schedule(make_simulator):
 
     sim.sync_and_repartition, sim.rebuild_halo = count_full, count_halo
     sim.run()
-    assert calls["full"] == 3  # steps 0, 40, 80
+    assert calls["full"] == 2  # steps 40, 80 (setup() already partitioned for step 0)
     assert calls["halo"] == len(sim.drift_rebuild_steps) >= 3
     assert not set(sim.drift_rebuild_steps) & {0, 40, 80}
     assert sim.drift_breach_steps == []

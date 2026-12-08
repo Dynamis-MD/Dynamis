@@ -318,13 +318,17 @@ class Simulator:
 
         # (2) initialize simulator state from the global system and partition it.
         self.initialize_simulator_state(global_mol_info, device=self.device)
-
-        # (3) Repartition if needed and update writer atom-count metadata.
-        self.sync_and_repartition(device=self.device)
+        # A reused integrator would otherwise start from the previous system's forces.
+        self.integrator.reset()
+        self.writer.update_atom_counts(
+            self.state.local_partition_info.atom_counts.to(torch.uint32)
+        )
 
     def sync_and_repartition(self, device: Optional[torch.device] = None) -> None:
-        self.state.sync_and_repartition()
-        # TODO: ADD appropriate barriers/synchronization if needed here
+        # The integrator's forces are at the current positions, which a repartition
+        # does not move: carry them over rather than paying a model call to recompute.
+        forces = getattr(self.integrator, "prev_forces", None)
+        forces = self.state.sync_and_repartition(carry=forces)
         self.model.initialize_buffers(
             self.state.local_partition_info, device=device if device else self.device
         )
@@ -332,7 +336,10 @@ class Simulator:
             self.writer.update_atom_counts(
                 self.state.local_partition_info.atom_counts.to(torch.uint32)
             )
-        self.integrator.reset()
+        if forces is None:
+            self.integrator.reset()
+        else:
+            self.integrator.prev_forces = forces
         self._reset_drift_flags()  # state.sync_and_repartition() re-latched the reference
 
     def rebuild_halo(self, device: Optional[torch.device] = None) -> None:
@@ -380,7 +387,8 @@ class Simulator:
         return False
 
     def should_rebalance(self, step: int) -> bool:
-        if self.config.rebalance_interval == 0:
+        # One rank owns every atom: a repartition would change nothing.
+        if self.config.rebalance_interval == 0 or self.dist_environment.world_size == 1:
             return False
         if step % self.config.rebalance_interval == 0:
             return True
@@ -459,7 +467,8 @@ class Simulator:
                 # Read the last step's drift word before repartitioning, which clears
                 # it: a breach on that step must still be recorded.
                 tripped = total_done > 0 and self.drift_watchdog_tripped()
-                rebalance = self.should_rebalance(total_done)
+                # setup() has just partitioned: no repartition at step 0.
+                rebalance = total_done > 0 and self.should_rebalance(total_done)
                 if rebalance:
                     self.timer.start("repartition", TimerClass.Other)
                     self.sync_and_repartition()
