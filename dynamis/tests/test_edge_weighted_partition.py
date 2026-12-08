@@ -3,7 +3,8 @@
 import pytest
 import torch
 
-from dynamis.simulatorState import SimState
+from dynamis.simulatorState import SimState, partial_edge_weights
+from dynamis_state.dynamis_state_impl import radius_graph_pbc_ex
 from dynamis_state import (
     DistEnvironment,
     KDTreePartitioner,
@@ -61,14 +62,16 @@ def _make_heterogeneous_mol(device: torch.device) -> MolecularInfo:
 
 
 class _SpyPartitioner:
-    """Records whether SimState calls the 2-arg or 3-arg partition overload."""
+    """Records the overload SimState calls and whether it passed edge weights."""
 
     def __init__(self, inner=None):
         self._inner = inner if inner is not None else SFCPartitioner(SFCCurveType.Morton)
         self.calls: list[int] = []
+        self.weighted: list[bool] = []
 
     def partition(self, molecular_system, dist_env, *args):
         self.calls.append(2 + len(args))
+        self.weighted.append(molecular_system.edge_counts is not None)
         info = PartitionMessagePassingInfo()
         n = int(molecular_system.num_atoms)
         dev = molecular_system.atom_positions.device
@@ -118,8 +121,8 @@ def test_simple_partitioner_uses_two_arg_even_when_enabled():
     assert spy.calls == [2, 2]
 
 
-@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Mode 3 edge weights")
-def test_cuda_dispatches_three_arg_when_enabled_and_two_arg_when_disabled():
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for edge weights")
+def test_cuda_passes_edge_weights_only_when_enabled():
     dev = torch.device("cuda:0")
     mol = _make_heterogeneous_mol(dev)
 
@@ -132,9 +135,10 @@ def test_cuda_dispatches_three_arg_when_enabled_and_two_arg_when_disabled():
         device=dev,
         edge_weighted_partition=True,
     )
-    assert spy_on.calls == [3]
     state_on.sync_and_repartition()
-    assert spy_on.calls == [3, 3]
+    assert spy_on.calls == [2, 2]
+    assert spy_on.weighted == [True, True]
+    assert mol.edge_counts is None  # the shared system is not modified
 
     spy_off = _SpyPartitioner()
     state_off = SimState(
@@ -145,9 +149,42 @@ def test_cuda_dispatches_three_arg_when_enabled_and_two_arg_when_disabled():
         device=dev,
         edge_weighted_partition=False,
     )
-    assert spy_off.calls == [2]
     state_off.sync_and_repartition()
     assert spy_off.calls == [2, 2]
+    assert spy_off.weighted == [False, False]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for edge weights")
+@pytest.mark.parametrize("k, strict", [(0, False), (8, False), (8, True)])
+@pytest.mark.parametrize("world_size", [1, 3])
+def test_sliced_edge_weights_match_auto_weighted_partition(k, strict, world_size):
+    """The rank slices sum to the weights of the partitioner's auto-weighted overload,
+    so the partition is identical to the one it builds from the global graph."""
+    dev = torch.device("cuda:0")
+    mol = _make_heterogeneous_mol(dev)
+    cfg = _make_config(cutoff=5.0, side=40.0)
+    cfg.max_num_neighbors = k
+    cfg.enforce_max_strictly = strict
+    cfg.cell, cfg.pbc = cfg.cell.to(dev), cfg.pbc.to(dev)
+
+    weights = sum(partial_edge_weights(mol.atom_positions, cfg, r, world_size) for r in range(world_size))
+    # The overload's formula on the global graph.
+    edge_index = radius_graph_pbc_ex(mol.atom_positions, cfg.cell, cfg.pbc, 5.0, k, strict, None, None)[0]
+    expect_weights = torch.bincount(edge_index[1], minlength=mol.num_atoms)
+    if k > 0:
+        expect_weights += torch.bincount(edge_index[0], minlength=mol.num_atoms)
+    assert torch.equal(weights, expect_weights)
+
+    weighted = MolecularInfo()
+    weighted.num_atoms = mol.num_atoms
+    weighted.atom_vertex_numbers = mol.atom_vertex_numbers
+    weighted.atom_positions = mol.atom_positions
+    weighted.edge_counts = weights
+    for partitioner in (SFCPartitioner(SFCCurveType.Morton), KDTreePartitioner()):
+        env = _make_env(world_size=2, rank=0)
+        expect = partitioner.partition(mol, env, cfg)
+        got = partitioner.partition(weighted, env)
+        assert torch.equal(got.partition_id, expect.partition_id)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA required for Mode 3 edge weights")
@@ -158,7 +195,10 @@ def test_cuda_dispatches_three_arg_when_enabled_and_two_arg_when_disabled():
         lambda: KDTreePartitioner(),
     ],
 )
-def test_cuda_edge_weighted_partition_balances_heterogeneous_density(partitioner_fn):
+def test_cuda_edge_weighted_partition_balances_heterogeneous_density(partitioner_fn, monkeypatch):
+    # A stand-in 2-rank environment on one process: count the weights locally even
+    # when this test runs inside a real process group (under torchrun).
+    monkeypatch.setattr("dynamis.simulatorState.dist.is_initialized", lambda: False)
     dev = torch.device("cuda:0")
     mol = _make_heterogeneous_mol(dev)
     env = _make_env(world_size=2, rank=0)
