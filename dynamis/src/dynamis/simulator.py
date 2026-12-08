@@ -27,8 +27,10 @@ from dynamis_integrator import (
     DynamisIntegrator,
     AVALIABLE_INTEGRATORS,
 )
+from dynamis.speed_balance import SpeedBalanceConfig, SpeedBalancer
 from typing import List, Union, Literal, Optional
 from dataclasses import dataclass
+import logging
 import os
 import torch
 import torch.distributed as dist
@@ -81,6 +83,9 @@ class SimulatorConfig:
     drift_threshold_angstrom: Optional[float] = (
         None  # None -> ghost_buffer_angstrom / 2
     )
+    # Speed-aware dynamic load balancing at every repartition (dynamis/speed_balance.py): None = off.
+    # Needs an SFC partitioner and a model whose exchanger counts waits on the GPU (device-sync pushes).
+    speed_balance: Optional[SpeedBalanceConfig] = None
 
     # Output
     output_dir: str = "./results"
@@ -190,6 +195,19 @@ class Simulator:
         )
         self._drift_dt: float = config.timestep_fs
         self._steps_done = 0
+        self.speed_balancer: Optional[SpeedBalancer] = None
+        if config.speed_balance is not None and dist_environment.world_size > 1:
+            if not config.partition_algorithm.startswith("sfc"):
+                raise ValueError("speed_balance needs an SFC partitioner (rank capacities), got "
+                                 f"partition_algorithm={config.partition_algorithm!r}")
+            if config.rebalance_interval <= config.speed_balance.skip_steps:
+                raise ValueError("speed_balance measures the steps between two repartitions: rebalance_interval "
+                                 f"({config.rebalance_interval}) must exceed skip_steps "
+                                 f"({config.speed_balance.skip_steps})")
+            from dynamis_model.comm import wait_timer
+
+            wait_timer.enable(device)  # time NCCL collectives too; before any CUDA-graph capture
+            self.speed_balancer = SpeedBalancer(config.speed_balance, dist_environment.world_size, device)
         self.drift_rebuild_steps: List[int] = (
             []
         )  # steps preceded by a halo-only rebuild
@@ -461,9 +479,13 @@ class Simulator:
                 tripped = total_done > 0 and self.drift_watchdog_tripped()
                 rebalance = self.should_rebalance(total_done)
                 if rebalance:
+                    if self.speed_balancer is not None:
+                        self.update_rank_capacity(total_done)
                     self.timer.start("repartition", TimerClass.Other)
                     self.sync_and_repartition()
                     self.timer.stop()
+                if self.speed_balancer is not None:
+                    self.speed_balancer.begin_step(self._wait_exchanger(), self.config.rebalance_interval)
                 # Where.Both: step() launches async CUDA work, so a host-only timer misses it.
                 self.timer.start("iteration", TimerClass.Total, Where.Both)
                 if tripped and not rebalance:  # a repartition already rebuilt the halo
@@ -482,6 +504,41 @@ class Simulator:
         finally:
             # Runs even on exception/interrupt so timing data isn't lost.
             TimingRegistry.instance().close()
+
+    def _wait_exchanger(self):
+        """the model's exchanger if it counts waits on the GPU (device-sync pushes), else None"""
+        ex = getattr(self.model, "exchanger", None)
+        return ex if hasattr(ex, "copy_wait_stats") and getattr(ex, "replay_safe", False) else None
+
+    def update_rank_capacity(self, step: int) -> Optional[List[float]]:
+        """Speed-aware load balancing, called before a repartition: gather every rank's load of the window that
+        ends here and let the SpeedBalancer set the partitioner's rank capacities (every rank decides from the
+        same values). Returns the new capacities, or None if unchanged."""
+        sb, W = self.speed_balancer, self.dist_environment.world_size
+        exchanger = self._wait_exchanger()
+        if exchanger is None:  # the same on every rank (same model and settings)
+            if self.dist_environment.global_rank == 0:
+                logging.getLogger(__name__).warning(
+                    "speed_balance is off: the model has no exchanger that counts waits on the GPU "
+                    "(device-sync halo push)")
+            self.speed_balancer = None
+            return None
+        active = sb.active  # the same on every rank
+        mine = sb.end_window(exchanger)
+        if not active:
+            return None
+        row = torch.tensor([0.0, 0.0, 0.0, 0.0] if mine is None else [1.0, *mine],
+                           dtype=torch.float64, device=self.device)
+        rows = [torch.empty_like(row) for _ in range(W)]
+        dist.all_gather(rows, row)
+        g = torch.stack(rows).cpu().tolist()  # [W, 4]: measured, load s, steps, mean step time s
+        if min(r[0] for r in g) == 0.0:
+            return None
+        part = self.state.partitioner
+        new = sb.decide([r[1] for r in g], g[0][2], g[0][3], list(part.rank_capacity()), step)
+        if new is not None:
+            part.set_rank_capacity(new)
+        return new
 
     def close(self) -> None:
         """Release model resources that must not outlive the process group (call on every rank before
