@@ -94,11 +94,15 @@ static torch::Tensor compute_hilbert_keys_cpu(const torch::Tensor &pos, // [N, 3
 // ---------------------------------------------------------------------------
 static PartitionMessagePassingInfo do_partition(const MolecularInfo &state,
                                                 const DistEnvironment &env,
-                                                const torch::Tensor &weights, // may be undefined
-                                                SFCCurveType curve_type)
+                                                torch::Tensor weights, // may be undefined
+                                                SFCCurveType curve_type,
+                                                const std::vector<int64_t> &cap_prefix) // empty: equal
 {
     PartitionMessagePassingInfo info;
     auto device = state.atom_positions.device();
+    if (!cap_prefix.empty() && !weights.defined()) // capacities on an atom-count split
+        weights = torch::ones({ static_cast<int64_t>(state.num_atoms) },
+                              torch::TensorOptions().dtype(torch::kLong).device(device));
     auto long_opts = torch::TensorOptions().dtype(torch::kLong).device(device);
 
     int64_t N = static_cast<int64_t>(state.num_atoms);
@@ -108,7 +112,11 @@ static PartitionMessagePassingInfo do_partition(const MolecularInfo &state,
 
     torch::Tensor labels;
     if (device.is_cuda()) {
-        labels = sfc_partition_cuda(state.atom_positions.to(torch::kFloat), weights, W, ct);
+        torch::Tensor cp;
+        if (!cap_prefix.empty())
+            cp = torch::tensor(cap_prefix, torch::TensorOptions().dtype(torch::kLong))
+                         .to(device);
+        labels = sfc_partition_cuda(state.atom_positions.to(torch::kFloat), weights, W, ct, cp);
     } else {
         // CPU fallback: compute keys → sort → assign
         auto pos = state.atom_positions.to(torch::kFloat);
@@ -138,6 +146,11 @@ static PartitionMessagePassingInfo do_partition(const MolecularInfo &state,
             for (int64_t i = 0; i < N; i++) {
                 int64_t cs = cumsum_w[i].item<int64_t>();
                 int64_t p = (total > 0) ? (cs * W) / total : int64_t(0);
+                if (!cap_prefix.empty() && total > 0) { // as assign_partition_capacity_kernel
+                    p = 0;
+                    while (p + 1 < W && cap_prefix[p + 1] * total <= cs * cap_prefix[W])
+                        ++p;
+                }
                 p = std::max(p, int64_t(0));
                 p = std::min(p, W - 1);
                 labels[perm[i].item<int64_t>()] = p;
@@ -186,7 +199,8 @@ PartitionMessagePassingInfo SFCPartitioner::partition(const MolecularInfo &state
     t.start("partition", TimerClass::Compute,
             state.atom_positions.is_cuda() ? Where::Device : Where::Host);
 
-    auto result = do_partition(state, env, state.edge_counts, curve_type_);
+    auto result = do_partition(state, env, state.edge_counts, curve_type_,
+                               capacity_prefix(env.world_size));
 
     t.stop();
 
@@ -232,7 +246,8 @@ PartitionMessagePassingInfo SFCPartitioner::partition(const MolecularInfo &state
     }
 
     // Partition using computed weights
-    auto info = do_partition(state, env, edge_counts, curve_type_);
+    auto info = do_partition(state, env, edge_counts, curve_type_,
+                             capacity_prefix(env.world_size));
 
     // Store graph for downstream use
     info.edge_index = edge_idx;

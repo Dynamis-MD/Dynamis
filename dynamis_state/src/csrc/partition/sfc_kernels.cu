@@ -172,6 +172,33 @@ __global__ void assign_partition_weighted_kernel(
     labels[perm[i]] = p;
 }
 
+// ---------------------------------------------------------------------------
+// K4c: Assign partitions (weighted, per-rank capacities). Rank k owns the atoms whose inclusive
+// weight prefix cs satisfies C_k / C_W <= cs / total < C_{k+1} / C_W, i.e. p = the largest k in
+// [0, W-1] with C_k * total <= cs * C_W. With C_k = k (equal capacities) this is K4's
+// floor(cs * W / total). All int64: C_W = 2^16 * W (mean-normalized fixed point), so the products
+// stay below 2^63 for total * W < 2^47 (e.g. 5e9 weight at W = 1e4).
+// ---------------------------------------------------------------------------
+__global__ void assign_partition_capacity_kernel(
+    const int64_t* __restrict__ perm,
+    const int64_t* __restrict__ cumsum_w,
+    const int64_t* __restrict__ cap_prefix,  // [W + 1], C_0 = 0
+    int64_t* __restrict__ labels,
+    int64_t N,
+    int64_t W
+) {
+    int64_t i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= N) return;
+    const int64_t total = cumsum_w[N - 1];
+    const int64_t lhs = cumsum_w[i] * cap_prefix[W];
+    int64_t lo = 0, hi = W - 1;  // largest k with cap_prefix[k] * total <= lhs (k = 0 qualifies)
+    while (lo < hi) {
+        const int64_t mid = (lo + hi + 1) / 2;
+        if (cap_prefix[mid] * total <= lhs) lo = mid; else hi = mid - 1;
+    }
+    labels[perm[i]] = (total > 0) ? lo : (int64_t)0;
+}
+
 // ===========================================================================
 // Host: SFC partition CUDA implementation
 // ===========================================================================
@@ -179,7 +206,8 @@ at::Tensor sfc_partition_cuda_impl(
     at::Tensor pos,       // [N, 3] float32 CUDA contiguous
     at::Tensor weights,   // [N] float32 CUDA contiguous, or undefined
     int64_t W,
-    int64_t curve_type    // 0=Morton, 1=Hilbert
+    int64_t curve_type,   // 0=Morton, 1=Hilbert
+    at::Tensor cap_prefix // [W + 1] int64, or undefined = equal split
 ) {
     c10::cuda::CUDAGuard guard(pos.device());
     auto stream = at::cuda::getCurrentCUDAStream();
@@ -232,12 +260,22 @@ at::Tensor sfc_partition_cuda_impl(
         auto sorted_w = weights.to(at::kLong).index_select(0, perm);
         auto cumsum_w = sorted_w.cumsum(0);  // int64, exact
 
-        assign_partition_weighted_kernel<<<blocks_N, BLOCK, 0, stream>>>(
-            perm.data_ptr<int64_t>(),
-            cumsum_w.data_ptr<int64_t>(),
-            labels.data_ptr<int64_t>(),
-            N, W
-        );
+        if (cap_prefix.defined()) {
+            assign_partition_capacity_kernel<<<blocks_N, BLOCK, 0, stream>>>(
+                perm.data_ptr<int64_t>(),
+                cumsum_w.data_ptr<int64_t>(),
+                cap_prefix.data_ptr<int64_t>(),
+                labels.data_ptr<int64_t>(),
+                N, W
+            );
+        } else {
+            assign_partition_weighted_kernel<<<blocks_N, BLOCK, 0, stream>>>(
+                perm.data_ptr<int64_t>(),
+                cumsum_w.data_ptr<int64_t>(),
+                labels.data_ptr<int64_t>(),
+                N, W
+            );
+        }
     } else {
         assign_partition_unweighted_kernel<<<blocks_N, BLOCK, 0, stream>>>(
             perm.data_ptr<int64_t>(),

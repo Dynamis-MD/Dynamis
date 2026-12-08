@@ -4,9 +4,10 @@
 
 // Forward declaration of internal CUDA implementation (defined in sfc_kernels.cu)
 at::Tensor sfc_partition_cuda_impl(at::Tensor pos, at::Tensor weights, int64_t W,
-                                   int64_t curve_type);
+                                   int64_t curve_type, at::Tensor cap_prefix);
 
-at::Tensor sfc_partition_cuda(at::Tensor pos, at::Tensor weights, int64_t W, int64_t curve_type)
+at::Tensor sfc_partition_cuda(at::Tensor pos, at::Tensor weights, int64_t W, int64_t curve_type,
+                              at::Tensor cap_prefix)
 {
     TORCH_CHECK(pos.is_cuda(), "pos must be a CUDA tensor");
     TORCH_CHECK(pos.dim() == 2 && pos.size(1) == 3, "pos must have shape [N, 3], got [",
@@ -29,5 +30,11 @@ at::Tensor sfc_partition_cuda(at::Tensor pos, at::Tensor weights, int64_t W, int
         weights = weights.to(at::kLong).contiguous();
     }
 
-    return sfc_partition_cuda_impl(pos, weights, W, curve_type);
+    if (cap_prefix.defined()) {
+        TORCH_CHECK(cap_prefix.dim() == 1 && cap_prefix.size(0) == W + 1,
+                    "cap_prefix must have shape [W + 1]");
+        cap_prefix = cap_prefix.to(pos.device(), at::kLong).contiguous();
+        TORCH_CHECK(weights.defined(), "cap_prefix needs weights (unit weights for an atom-count split)");
+    }
+    return sfc_partition_cuda_impl(pos, weights, W, curve_type, cap_prefix);
 }

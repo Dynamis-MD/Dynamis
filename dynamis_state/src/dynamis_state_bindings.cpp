@@ -92,12 +92,20 @@ PYBIND11_MODULE(dynamis_state_impl, m)
                                    const dynamis_state::SimulationConfig &>(
                          &dynamis_state::KDTreePartitioner::partition),
                  "Partition: auto-compute edge weights via radius_graph_pbc (CUDA)")
-            .def("build_halo_maps", &dynamis_state::KDTreePartitioner::build_halo_maps);
+            .def("build_halo_maps", &dynamis_state::KDTreePartitioner::build_halo_maps)
+            .def("set_rank_capacity", &dynamis_state::KDTreePartitioner::set_rank_capacity,
+                 py::arg("capacity"),
+                 "Per-rank relative work share (speed-aware partitioning); [] = equal split")
+            .def("rank_capacity", &dynamis_state::KDTreePartitioner::rank_capacity);
 
     py::class_<dynamis_state::SimpleSpatialPartitioner>(m, "SimpleSpatialPartitioner")
             .def(py::init<>())
             .def("partition", &dynamis_state::SimpleSpatialPartitioner::partition)
-            .def("build_halo_maps", &dynamis_state::SimpleSpatialPartitioner::build_halo_maps);
+            .def("build_halo_maps", &dynamis_state::SimpleSpatialPartitioner::build_halo_maps)
+            .def("set_rank_capacity", &dynamis_state::SimpleSpatialPartitioner::set_rank_capacity,
+                 py::arg("capacity"),
+                 "Per-rank relative work share (speed-aware partitioning); [] = equal split")
+            .def("rank_capacity", &dynamis_state::SimpleSpatialPartitioner::rank_capacity);
 
     py::enum_<dynamis_state::SFCCurveType>(m, "SFCCurveType")
             .value("Morton", dynamis_state::SFCCurveType::Morton)
@@ -118,7 +126,11 @@ PYBIND11_MODULE(dynamis_state_impl, m)
                                    const dynamis_state::SimulationConfig &>(
                          &dynamis_state::SFCPartitioner::partition),
                  "Partition: auto-compute edge weights via radius_graph_pbc (CUDA)")
-            .def("build_halo_maps", &dynamis_state::SFCPartitioner::build_halo_maps);
+            .def("build_halo_maps", &dynamis_state::SFCPartitioner::build_halo_maps)
+            .def("set_rank_capacity", &dynamis_state::SFCPartitioner::set_rank_capacity,
+                 py::arg("capacity"),
+                 "Per-rank relative work share (speed-aware partitioning); [] = equal split")
+            .def("rank_capacity", &dynamis_state::SFCPartitioner::rank_capacity);
 
     py::class_<dynamis_state::TrajectoryWriterImpl>(m, "TrajectoryWriterImpl")
             .def(py::init<uint32_t, py::bytes, const std::string &, const std::string &,
