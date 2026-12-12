@@ -133,10 +133,6 @@ def graphed_uma_call(uma, pad=1.01, piecewise=False):
     from dynamis_model.nnp.uma_fused.graphed_predict import GraphedPredict, fast_clone
     from fairchem.core.units.mlip_unit.predict import _prepare_inference_gradients
 
-    assert uma.predictor.inference_settings.compile, (
-        "fused_graph needs the compiled model: eager fairchem copies host tensors (dataset embedding lookup) "
-        "inside the forward, which a CUDA-graph capture rejects")
-
     class GraphedUMACall(GraphedPredict):
         def _make_key(self, data, E_eff, N_eff):
             # baked into the graph besides the shapes: the python-int num_local slicing (MaskedHeadWrapper, balance
