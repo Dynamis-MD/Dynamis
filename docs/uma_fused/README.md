@@ -45,7 +45,8 @@ Contract (`FusedEdgeBlock.op(x, edge_index, wigner, wigner_inv_env, h)`):
   (`inv_env` = envelope * D^T), `h` [E, 128] = the radial MLP's last hidden layer.
 * returns [N, 9, 128] fp32 messages (exactly zero rows for nodes that are no edge's target);
   backward: dx, d wigner, d wigner_inv_env (block-diagonal entries, others exactly zero), dh.
-* UMA-s shapes only (lmax = mmax = 2, C = H = 128), frozen weights, a target may have at most 128 edges.
+* UMA-s shapes only (lmax = mmax = 2, C = H = 128), frozen weights. No limit on the number of edges of a target
+  (more than 128: several tiles, see below).
 
 Math per edge (fp64 ground truth: `reference.edge_block_reference`): rotate `y = D x[src|tgt]`, permute L -> M rows,
 scale by the radial (`h W_last^T + b_last`), conv1 (three m-block GEMMs + bias), gate (SiLU on M0, sigmoid gates on
@@ -56,13 +57,28 @@ greedily from a look-ahead window of 32 segments (94-97 % fill). Packing runs on
 (`gpu_pack.py`, chunked greedy, 1024 segments per warp). Padding slots carry `Dinv = 0` and contribute nothing in the
 forward and backward.
 
+Targets with more than 128 edges (dense systems: proteins, solvated systems, high pressure; also a target at 127-128
+neighbours plus the padding self-loops of the graph path). The packer cuts such a target's edges into chunks of 128
+(the last one shorter) and packs every chunk as a segment of its own, so the target spans several tiles. K2 writes
+one output row per tile slot without accumulation, and two tiles must never write the same row: the first chunk
+keeps the target's row, every continuation chunk gets a *virtual row* behind the node rows of K2's output
+(`E_cap // 128` rows: enough for every list within the edge capacity, since a continuation chunk follows 128 edges of
+the same target; uninitialised, only rows written in the call are read). After K2 one small kernel
+(`gpu_pack.virt_reduce`) adds the virtual rows to their target's row in chunk order (fixed order: still bitwise
+reproducible). Its launch does not depend on the data (the grid is fixed by the capacity, the number of virtual rows
+in use is read on the device), so the captured graphs are unchanged when a neighbour-list change takes an atom above
+128: the list is re-packed in place and the graph replayed, no re-allocation and no re-capture. K0r, K1 and the
+backward (S1 gathers per edge by target, S3 walks a per-node CSR) work per edge / per node and do not see the chunks.
+Without such targets the tiles are the same as before and `virt_reduce` returns at once. Cost: `E_cap // 128` extra
+output rows per block (36 bytes per edge of capacity) and two small packer kernels per neighbour list.
+
 Kernels (one CUDA graph per block for the forward, one for the backward):
 
 | stage | kernel | what |
 |---|---|---|
 | K0r | `k0r_cute.py` (CuTe, tcgen05) | radial = h W_last^T + b (TMEM), `A = radial * D x[src|tgt]` in M-row order, FP16 [Ep, 2304]; also writes the FP16 packed radial for S3 |
 | K1 | `k1_cute.py` (CuTe, paired-CTA tcgen05) | conv1 GEMMs + bias + sigmoid epilogue -> saved `zp` [Ep, 1152], `g` [Ep, 256] FP16, tile-interleaved layout |
-| K2 | `k2_cute.py` (CuTe, tcgen05 TS MMAs) | `z = act(zp) * g`, conv2, inverse rotation + node reduction as an MMA (a target lives in one tile: no atomics) |
+| K2 | `k2_cute.py` (CuTe, tcgen05 TS MMAs) | `z = act(zp) * g`, conv2, inverse rotation + node reduction as an MMA (one output row per tile slot: no atomics); `gpu_pack.virt_reduce` then sums the rows of targets that span several tiles |
 | S0 + S1 | `s1_mma.py` (Triton prep + cuBLAS + generated CUDA, mma.sync) | per node `dOut . V`; per edge dz -> dh (dgate, dzp) and dDinv |
 | S2 | cuBLAS FP16 | `da = dh . W` (3 GEMMs, reduced-precision reduction off) |
 | S3 | `node_geo_cu.py` (generated CUDA) | dx, dD, d radial (FP16, packed) node-parallel over a CSR; `dh = d radial . W_last` (Triton, `edge_block.dh_gemm`) |
@@ -80,7 +96,11 @@ All kernel shapes and buffer addresses depend on a capacity, not on the current 
 (`enable_fused(n_headroom=...)`) with the padded halo on several ranks), tile capacity = 1.15 x the measured tile count. A new neighbour list (`dynamis_fused.new_topology()`
 bumps an epoch; otherwise detected by tensor identity) is re-packed in place on the GPU; the block graphs are replayed
 unchanged. E > E_cap or N > N_cap re-allocates (new generation: re-compile + re-capture). Tile-capacity overflow and
-too-high degrees are flagged on the device and checked lazily at the next rebuild (`OverflowError` / `ValueError`).
+edges that are not grouped by target are flagged on the device and checked lazily at the next rebuild
+(`OverflowError` / `ValueError`; the graph path checks every new list at once and re-allocates on a tile overflow).
+The messages name the rank, the largest target degree and the limit that was hit; the packer's device counters
+(`GPUTopology.d["counts"]`: tiles, segments, flags, largest degree, virtual rows in use, targets above 128) are part
+of every check. A degree above 128 is not an error (section 2); the first allocation logs how many targets are split.
 The packed Wigner matrices are shared by the 4 blocks of a predict (`_cap_geo`).
 Inside an outer capture (`graphed_predict`: whole-call graph or segment) the blocks record their kernels directly.
 Large systems (> 1M packed edges) share one graph memory pool (`DYNAMIS_UMA_SHARED_POOL`).
@@ -187,10 +207,16 @@ K2 alone (16k-like synthetic graph, 4,877 tiles): 0.99 ms.
 
 `dynamis_model/tests/uma_fused/` (skipped without an sm_100 GPU):
 * `test_uma_fused_edge_block.py`: op fwd + bwd vs fp64 autograd on synthetic weights / graphs, bitwise repeat,
-  neighbour-list change within capacity (epoch and identity), capacity growth, degree > 128 error.
-* `test_uma_fused_small_kernels.py`: Wigner l = 2 and EDE vs fairchem in fp64, GPU packer validity and flags.
+  neighbour-list change within capacity (epoch and identity), capacity growth; targets with more than 128 edges
+  (129 .. 700: static, appearing at a neighbour-list change without re-allocation, and under an outer CUDA graph
+  replayed after the in-place re-pack); text of the remaining capacity errors.
+* `test_uma_fused_small_kernels.py`: Wigner l = 2 and EDE vs fairchem in fp64, GPU packer validity (incl. the chunks
+  of over-full targets) and flags, `virt_reduce`.
 * `test_uma_fused_model.py`: `UMAModel` fused graph vs stock on `ch4_2k_splited.xyz` over neighbour-list changes,
   bitwise repeat (`DYNAMIS_DATA_DIR`, default `experiments/exp_datasets/baselines`).
+* `test_uma_fused_dense.py`: `UMAModel` fused graph vs stock on synthetic dense carbon (`dense_carbon.py`: 1728 atoms,
+  up to 273 neighbours inside 6 A): atoms pushed from <= 128 to > 128 neighbours without re-capture, bitwise return,
+  larger capacities.
 
 ## 9. Files (`dynamis_model/src/dynamis_model/nnp/uma_fused/`, lines)
 
@@ -198,7 +224,7 @@ K2 alone (16k-like synthetic graph, 4,877 tiles): 0.99 ms.
 |---|---:|---|
 | `common.py` | 103 | constants, M-row tables, CuTe compile cache, `set_regs`, `ilv_alloc`, `nvcc_build` |
 | `reference.py` | 143 | fp64-capable reference of the edge block (`edge_block_reference`, `EdgeBlockWeights`) |
-| `gpu_pack.py` | 251 | GPU tile packer (chunked greedy) + CSR, `GPUTopology` |
+| `gpu_pack.py` | 429 | GPU tile packer (chunks of over-full targets, chunked greedy) + CSR, `GPUTopology`, `virt_reduce` |
 | `ede_fused.py` | 148 | fused edge-degree-embedding scatter (Triton) |
 | `wigner_l2.py` | 302 | exact fp32 l = 2 Wigner (Triton fwd / bwd, custom op) |
 | `k0r_cute.py` | 296 | K0r (CuTe): radial GEMM + rotation -> A, packed radial |
@@ -206,7 +232,7 @@ K2 alone (16k-like synthetic graph, 4,877 tiles): 0.99 ms.
 | `k2_cute.py` | 588 | K2 (CuTe): gate, conv2, inverse rotation, node reduction |
 | `s1_mma.py` | 456 | S0 (Triton + cuBLAS) + S1 (generated CUDA, mma.sync) |
 | `node_geo_cu.py` | 251 | S3 (generated CUDA): dx, dD, d radial |
-| `edge_block.py` | 401 | `FusedEdgeBlock`: capacity state, CUDA graphs, custom ops, backward glue |
+| `edge_block.py` | 426 | `FusedEdgeBlock`: capacity state, CUDA graphs, custom ops, backward glue |
 | `dynamis_fused.py` | 381 | `enable_fused`, UMA adaptor, skin neighbour list, graph entry |
 | `fairchem_patches.py` | 153 | radial fold, RMS-norm / gate / EDE patches of the fairchem backbone |
 | `fp16_patches.py` | 153 | FP16 GEMMs outside the edge op, exact Wigner switch |
