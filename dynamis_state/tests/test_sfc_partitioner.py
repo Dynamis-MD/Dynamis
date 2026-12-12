@@ -345,20 +345,6 @@ class TestSFCAutoWeighted:
         assert info.partition_id.min().item() >= 0
         assert info.partition_id.max().item() < 4
 
-    def test_auto_weighted_edge_index_populated(self, curve_type):
-        """Mode 3 should populate edge_index [2, E] at cutoff radius."""
-        device = torch.device("cuda")
-        state = _make_global_state(100, device)
-        cfg = _make_sim_config(3.0, device)
-        env = _make_env(rank=0, world_size=4)
-
-        info = SFCPartitioner(curve_type).partition(state, env, cfg)
-
-        assert info.edge_index is not None
-        assert info.edge_index.dim() == 2
-        assert info.edge_index.shape[0] == 2
-        assert info.edge_index.shape[1] > 0
-
     def test_auto_weighted_covers_all_atoms(self, curve_type):
         """Union of partition_indices across all ranks = arange(N)."""
         device = torch.device("cuda")
@@ -375,15 +361,6 @@ class TestSFCAutoWeighted:
 
         combined = torch.cat(all_indices)
         assert torch.equal(combined.sort()[0], torch.arange(N, device=device))
-
-    def test_unweighted_no_edge_index(self, curve_type):
-        """Mode 1 (unweighted, no config) should NOT populate edge_index."""
-        device = torch.device("cuda")
-        state = _make_global_state(50, device)
-        env = _make_env(rank=0, world_size=2)
-
-        info = SFCPartitioner(curve_type).partition(state, env)
-        assert info.edge_index is None
 
 
 @requires_cuda

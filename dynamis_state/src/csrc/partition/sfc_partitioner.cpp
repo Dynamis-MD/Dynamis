@@ -4,7 +4,7 @@
 //   1. Unweighted:     edge_counts undefined, no SimulationConfig
 //   2. User-weighted:  edge_counts set on MolecularInfo
 //   3. Auto-weighted:  edge_counts undefined + SimulationConfig provided
-//      → builds graph at cutoff, computes edge_counts, stores edge_index
+//      → builds graph at cutoff, computes edge_counts
 
 #include "dynamis_state/partitioner.hpp"
 #include "dynamis_state/sfc.hpp"
@@ -233,9 +233,6 @@ PartitionMessagePassingInfo SFCPartitioner::partition(const MolecularInfo &state
 
     // Partition using computed weights
     auto info = do_partition(state, env, edge_counts, curve_type_);
-
-    // Store graph for downstream use
-    info.edge_index = edge_idx;
 
     t.stop();
 

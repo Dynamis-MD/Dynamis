@@ -288,7 +288,6 @@ class ScalableHaloPartitioner:
         info.recv_offsets = recv_off
         info.recv_ghost_indices = recv_ghost_idx
         info.interior_mask = interior_mask
-        info.edge_index_halo = edges
 
         m = info.global_send_recv_matrix
         counts = (send_off[1:] - send_off[:-1]).to(m.dtype)

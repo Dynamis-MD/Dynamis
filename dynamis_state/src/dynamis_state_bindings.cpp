@@ -62,9 +62,6 @@ PYBIND11_MODULE(dynamis_state_impl, m)
                            &dynamis_state::PartitionMessagePassingInfo::recv_ghost_indices)
             .def_readwrite("interior_mask",
                            &dynamis_state::PartitionMessagePassingInfo::interior_mask)
-            .def_readwrite("edge_index", &dynamis_state::PartitionMessagePassingInfo::edge_index)
-            .def_readwrite("edge_index_halo",
-                           &dynamis_state::PartitionMessagePassingInfo::edge_index_halo)
             .def_readwrite("atom_counts", &dynamis_state::PartitionMessagePassingInfo::atom_counts);
 
     py::class_<dynamis_state::DynamisState>(m, "DynamisState")

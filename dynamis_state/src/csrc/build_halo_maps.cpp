@@ -50,7 +50,6 @@ void AbstractPartitioner::build_halo_maps(PartitionMessagePassingInfo &info,
     info.recv_offsets = std::get<2>(halo);
     info.recv_ghost_indices = std::get<3>(halo);
     info.interior_mask = std::get<4>(halo);
-    info.edge_index_halo = edge_index;
 
     // Row R of the send/recv matrix: halo send counts, local atom count on the diagonal.
     const auto &send_offsets = info.send_offsets;
