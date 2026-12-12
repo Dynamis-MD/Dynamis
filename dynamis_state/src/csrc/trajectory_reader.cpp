@@ -263,6 +263,21 @@ read_dynamis_frame(int fd, const DynamisHeader &h, const std::string &path, uint
                 torch::zeros({ static_cast<int64_t>(h.num_atoms), 3 }, torch::kFloat32);
     }
 
+    // Multi-rank writers store rows in rank order, but the header's atom types
+    // are in global-ID order, so rows must be put back into ID order to match.
+    if (field_offsets.count("id")) {
+        torch::Tensor order = torch::argsort(atoms.atom_vertex_numbers);
+        torch::Tensor sorted_ids = atoms.atom_vertex_numbers.index_select(0, order);
+        torch::Tensor expected = torch::arange(0, static_cast<int64_t>(h.num_atoms), torch::kInt64);
+        if (!torch::equal(sorted_ids, expected)) {
+            throw std::runtime_error("'" + path + "': frame " + std::to_string(frame_index) +
+                                     " ids are not a permutation of [0, num_atoms)");
+        }
+        atoms.atom_vertex_numbers = sorted_ids;
+        atoms.atom_positions = atoms.atom_positions.index_select(0, order);
+        atoms.atom_velocities = atoms.atom_velocities.index_select(0, order);
+    }
+
     return { atoms, cell, pbc };
 }
 

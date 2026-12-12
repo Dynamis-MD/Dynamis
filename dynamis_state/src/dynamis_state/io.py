@@ -21,7 +21,8 @@ class TrajectoryReader:
         Dispatches on extension. frame_index defaults to -1 (the last frame)
         and indexes real frames uniformly for both formats; an out-of-range
         index raises RuntimeError. Missing indices are assumed sequential and
-        missing velocities default to zero.
+        missing velocities default to zero. .dynamis frames with indices are
+        returned in global-ID order, whatever order the ranks wrote them in.
 
         Returns (MolecularInfo, cell, pbc).
         """
