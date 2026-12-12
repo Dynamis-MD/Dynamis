@@ -2,7 +2,9 @@
 
 Synthetic weights and graphs (no captured data, no model download). Covers forward + backward against autograd of
 ``reference.edge_block_reference`` in fp64, bitwise reproducibility, a neighbour-list change within capacity (with and
-without a topology epoch), capacity growth, and rows that are no edge's target. Needs an sm_100 GPU.
+without a topology epoch), capacity growth, rows that are no edge's target, and targets with more than 128 edges
+(several tiles per target: static, appearing at a neighbour-list change, and under an outer CUDA graph).
+Needs an sm_100 GPU.
 """
 import pytest
 import torch
@@ -178,12 +180,180 @@ def test_capacity_growth(block):
     assert eb._CAP[dev]["gen"] == gen + 1
 
 
-def test_degree_above_tile_size_is_reported(block):
-    """a target with > 128 edges cannot be packed: the lazy capacity check raises at the next rebuild"""
+def _graph_degrees(seed, N, degs, dev="cuda"):
+    """like _graph, with the degree of every target given (targets = the first len(degs) rows)"""
+    g = torch.Generator().manual_seed(seed)
+    d = torch.as_tensor(degs)
+    tgt = torch.repeat_interleave(torch.arange(d.numel()), d)
+    E = tgt.numel()
+    src = torch.randint(0, N, (E,), generator=g)
+    D = _blockdiag_rot(E, g)
+    Dinv = torch.rand(E, 1, 1, generator=g, dtype=torch.float64) * D.transpose(1, 2)
+    x = torch.randn(N, 9, C, generator=g, dtype=torch.float64)
+    h = torch.randn(E, 128, generator=g, dtype=torch.float64)
+    dout = torch.randn(N, 9, C, generator=g, dtype=torch.float64)
+    f32 = lambda t: t.float().to(dev)  # noqa: E731
+    return dict(ei=torch.stack((src, tgt)).to(dev), x=f32(x), D=f32(D), Dinv=f32(Dinv), h=f32(h), dout=f32(dout),
+                N=N, E=E, tgt=tgt.to(dev))
+
+
+def test_degree_above_tile_size(block):
+    """targets with more than 128 edges span several tiles (issue #187): same accuracy as below the tile size,
+    bitwise repeatable, no error from the capacity check"""
     from dynamis_model.nnp.uma_fused import edge_block as eb
     blk, w, W_last, b_last = block
-    gr = _graph(6, N=300, n_tgt=200, deg=(129, 140))
-    _run_op(blk, gr)
-    with pytest.raises(ValueError):
-        eb._cap_check(eb._CAP[torch.device("cuda")])
+    dev = torch.device("cuda")
+    # every target above the tile size, up to 3 tiles per target
+    gr = _graph(6, N=300, n_tgt=200, deg=(129, 300))
+    res, errs = _check_vs_reference(blk, w, W_last, b_last, gr)
+    print("all targets 129..300, rel errors vs fp64:", {k: f"{v:.2e}" for k, v in errs.items()})
+    eb._cap_check(eb._CAP[dev])            # the lazy check of this list: no error
+    c = eb._CAP[dev]["topo"].d["counts"].tolist()
+    deg = torch.bincount(gr["tgt"])
+    deg = deg[deg > 0]
+    assert c[2] == 0 and c[3] == 0 and c[4] == int(deg.max()) and c[6] == 200
+    assert c[5] == int(((deg - 1) // 128).sum()) and c[1] == 200 + c[5]
+    for n, a, b in zip(NAMES, res, _run_op(blk, gr)):
+        assert torch.equal(a, b), f"{n} not bitwise reproducible"
+    # a few crowded targets among normal ones: exact multiples of the tile size, one edge more, many tiles
+    g = torch.Generator().manual_seed(7)
+    degs = torch.randint(20, 100, (500,), generator=g)
+    degs[torch.randperm(500, generator=g)[:8]] = torch.tensor([128, 129, 130, 255, 256, 257, 300, 700])
+    gr = _graph_degrees(7, 600, degs)
+    res, errs = _check_vs_reference(blk, w, W_last, b_last, gr)
+    print("8 crowded targets (up to 700), rel errors vs fp64:", {k: f"{v:.2e}" for k, v in errs.items()})
+    eb._cap_check(eb._CAP[dev])
+    c = eb._CAP[dev]["topo"].d["counts"].tolist()
+    assert c[4] == 700 and c[6] == 7 and c[5] == 1 + 1 + 1 + 1 + 2 + 2 + 5
+    for n, a, b in zip(NAMES, res, _run_op(blk, gr)):
+        assert torch.equal(a, b), f"{n} not bitwise reproducible"
+
+
+def test_degree_grows_past_tile_size_within_capacity(block):
+    """MD case of issue #187: a neighbour-list change takes targets from <= 128 to > 128 edges. The list is re-packed
+    in place (same capacity generation, same captured graphs), the results match the reference, and the first list
+    is reproduced bitwise afterwards"""
+    from dynamis_model.nnp.uma_fused import edge_block as eb
+    from dynamis_model.nnp.uma_fused.edge_block import set_topology_epoch
+    blk, w, W_last, b_last = block
+    dev = torch.device("cuda")
+    g = torch.Generator().manual_seed(8)
+    degs = torch.randint(90, 129, (400,), generator=g)      # near the tile size, none above
+    degs[:4] = 128
+    try:
+        set_topology_epoch(1001)
+        gr_a = _graph_degrees(8, 500, degs)
+        res_a, _ = _check_vs_reference(blk, w, W_last, b_last, gr_a)
+        cs = eb._CAP[dev]
+        gen = cs["gen"]
+        assert cs["topo"].d["counts"].tolist()[4:7] == [128, 0, 0]
+        # a few more neighbours for 40 atoms, two of them far above (within the edge capacity: +2 %)
+        degs_b = degs.clone()
+        degs_b[:40] += torch.randint(1, 12, (40,), generator=g)
+        degs_b[40] = 190
+        degs_b[41] = 262
+        gr_b = _graph_degrees(9, 500, degs_b)
+        assert gr_b["E"] <= cs["E_cap"] and int(degs_b.max()) > 128
+        set_topology_epoch(1002)
+        _, errs = _check_vs_reference(blk, w, W_last, b_last, gr_b)
+        print("after the change, rel errors vs fp64:", {k: f"{v:.2e}" for k, v in errs.items()})
+        eb._cap_check(cs)                                   # no error for this list
+        c = cs["topo"].d["counts"].tolist()
+        assert eb._CAP[dev] is cs and cs["gen"] == gen, "capacity re-allocated for a list that fits"
+        assert c[4] == int(degs_b.max()) and c[6] == int((degs_b > 128).sum()) and c[5] > 0
+        set_topology_epoch(1003)
+        for n, a, b in zip(NAMES, res_a, _run_op(blk, gr_a)):
+            assert torch.equal(a, b), f"{n}: first list not reproduced bitwise after the change"
+        assert cs["gen"] == gen
+    finally:
+        set_topology_epoch(None)
+
+
+def test_degree_change_inside_outer_graph(block):
+    """cap mode inside an outer CUDA graph (as graphed_predict captures the op): the graph is captured on a list with
+    all degrees <= 128 and replayed after an in-place re-pack of a list with degrees > 128 (no re-capture)"""
+    from dynamis_model.nnp.uma_fused import edge_block as eb
+    from dynamis_model.nnp.uma_fused.edge_block import set_topology_epoch
+    blk, w, W_last, b_last = block
+    dev = torch.device("cuda")
+    g = torch.Generator().manual_seed(10)
+    degs = torch.randint(90, 129, (400,), generator=g)
+    degs_b = degs.clone()
+    degs_b[:30] += torch.randint(1, 150, (30,), generator=g)
+    gr_a = _graph_degrees(10, 500, degs)
+    gr_b = _graph_degrees(11, 500, degs_b)
+    E_cap = int(max(gr_a["E"], gr_b["E"]))
+
+    def padded(gr):     # fixed shapes for the outer graph: zero-contribution edges (Dinv = 0) on the rows 400..499
+        P = E_cap + 16 - gr["E"]
+        out = dict(gr)
+        pad_t = 400 + torch.arange(P, device=dev) * 100 // P
+        assert int(torch.bincount(pad_t).max()) <= 128
+        out["ei"] = torch.cat((gr["ei"], torch.stack((pad_t, pad_t)).to(gr["ei"].dtype)), 1)
+        for k in ("D", "Dinv", "h"):
+            out[k] = torch.cat((gr[k], torch.zeros(P, *gr[k].shape[1:], device=dev)), 0)
+        out["E"], out["tgt"] = E_cap + 16, out["ei"][1]
+        return out
+    gr_a, gr_b = padded(gr_a), padded(gr_b)
+    static = {k: gr_a[k].clone() for k in ("x", "ei", "D", "Dinv", "h", "dout")}
+    graph = None
+    try:
+        set_topology_epoch(2001)
+        ref_a = _run_op(blk, gr_a)                       # eager: allocates the capacity, warms the kernels up
+        assert eb._CAP[dev]["topo"].d["counts"].tolist()[4] <= 128
+
+        def body():
+            leaves = [static[k].clone().requires_grad_(True) for k in ("x", "D", "Dinv", "h")]
+            out = blk.op(leaves[0], static["ei"], leaves[1], leaves[2], leaves[3])
+            return [out.detach()] + list(torch.autograd.grad(out, leaves, static["dout"]))
+        body()
+        torch.cuda.synchronize()
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph):
+            outs = body()
+        graph.replay()
+        for n, a, b in zip(NAMES, ref_a, outs):
+            assert torch.equal(a, b), f"{n}: graph replay differs from the eager op"
+        cs = eb._CAP[dev]
+        gen = cs["gen"]
+        # new neighbour list with degrees > 128: load the static inputs, re-pack in place (what
+        # graphed_predict._update_topology does), replay the SAME graph
+        for k in static:
+            static[k].copy_(gr_b[k])
+        set_topology_epoch(2002)
+        cs["ep"], cs["ei"] = object(), None
+        eb._cap_check(eb._cap_topology(dev, static["ei"], 500))
+        assert eb._CAP[dev] is cs and cs["gen"] == gen and cs["topo"].d["counts"].tolist()[4] > 128
+        graph.replay()
+        res_b = [t.clone() for t in outs]
+        _check_vs_reference(blk, w, W_last, b_last, gr_b, res=res_b)
+        graph.replay()
+        for n, a, b in zip(NAMES, res_b, outs):
+            assert torch.equal(a, b), f"{n}: replay not bitwise reproducible"
+    finally:
+        set_topology_epoch(None)
+        del graph
+
+
+def test_capacity_errors_name_rank_degree_and_limit(block):
+    """the remaining packing errors (edges not grouped by target, tile capacity) name the rank, the largest target
+    degree and the limit that was hit"""
+    from dynamis_model.nnp.uma_fused import edge_block as eb
+    from dynamis_model.nnp.uma_fused.gpu_pack import GPUTopology
+    blk, w, W_last, b_last = block
+    dev = torch.device("cuda")
     _check_vs_reference(blk, w, W_last, b_last, _graph(1, N=700, n_tgt=600))
+    cs = eb._CAP[dev]
+    gr = _graph(12, N=700, n_tgt=600)
+    perm = torch.randperm(gr["E"], device=dev)             # same edges, not grouped by target
+    gr["ei"] = gr["ei"][:, perm].contiguous()
+    _run_op(blk, gr)
+    with pytest.raises(ValueError, match=r"rank 0/1 \(cuda:\d+\).*not grouped by target.*largest target degree \d+"):
+        eb._cap_check(cs)
+    _check_vs_reference(blk, w, W_last, b_last, _graph(1, N=700, n_tgt=600))     # and the op still works
+    topo = GPUTopology(10, 100, dev, virt_cap=100)
+    tgt = torch.repeat_interleave(torch.arange(100, device=dev), 150)             # needs > 100 tiles
+    topo.update(torch.stack((tgt, tgt)))
+    with pytest.raises(OverflowError, match=r"rank 0/1 \(cuda:\d+\): tile capacity 10 exceeded \(\d+ tiles.*"
+                                            r"largest target degree 150 \(100 target\(s\) above the tile size 128\)"):
+        topo.check()
