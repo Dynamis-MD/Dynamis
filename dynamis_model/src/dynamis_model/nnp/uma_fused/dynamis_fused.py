@@ -181,7 +181,15 @@ def graphed_uma_call(uma, pad=1.01, piecewise=False):
 
 # ------------------------------------------------------------------------------------------------ skin neighbour list
 class SkinNeighborList:
-    """Verlet (skin) neighbour list for the whole-call-graph path, W = 1 (UMAModel(skin=...)).
+    """Verlet (skin) neighbour list for the fused graph path (UMAModel(skin=...)), one or several ranks.
+
+    Several ranks (domain decomposition): the candidates are built on the first n_rows rows (owned atoms + real halo
+    ghosts; the capacity-padded ghost block's pad rows follow them and are never an edge endpoint) and keep only edges
+    whose target is an owned row (< n_tgt), i.e. the backbone's ghost-target filter is applied once per build instead
+    of every call; the padding self-loops go on owned rows only (GraphedUMACall._pad_nodes). The ghost set and its row
+    order are fixed between halo rebuilds and the ghost rows' positions are this call's pushed positions, so the
+    candidates stay valid until some row (owned or ghost) moved > skin / 2 or the halo changed (caller: ``token``).
+    Each rank decides its rebuilds alone (no collective): its list only has to be right for its own targets.
 
     A candidate list with radius cutoff + skin is built with radius_graph_pbc_cuda only when some atom moved more than
     skin / 2 since the last build (minimum-image displacement) or the cell / atom count changed. Every call:
@@ -199,8 +207,9 @@ class SkinNeighborList:
     kept), so the per-call work has fixed shapes: `fast_call` replays it as a small CUDA graph ("prep graph": measure +
     compaction straight into the whole-call graph's static edge buffers + fused-op tile re-pack + one pinned D2H of
     the flags), then ONE sync, then the whole-call graph replay. Any rebuild / overflow -> the eager path.
-    Returns (edge_index [2, E_cap], cell_offsets [E_cap, 3], E_cap, E); E_cap grows (pad * E) only when E > E_cap
-    (-> the caller's graph re-captures)."""
+    Returns (edge_index [2, E_cap], cell_offsets [E_cap, 3], E_cap, E); E_cap grows (pad * E) when E > E_cap
+    (-> the caller's graph re-captures) and is re-fitted (may shrink) when the row count of pos or the target count
+    changes (a repartition: the caller re-captures anyway)."""
 
     EC_HEADROOM = 1.10
 
@@ -208,7 +217,10 @@ class SkinNeighborList:
         from dynamis_model.nnp.uma_fused.graphed_predict import PAD_CELLS
         self.cutoff, self.skin, self.pad, self.pad_cells = float(cutoff), float(skin), float(pad), PAD_CELLS
         self.cand = None
+        self.N = self.n_rows = self.n_tgt = None   # rows of pos / candidate rows / target (padding) rows
+        self.token = None                          # caller's halo token of the current candidates
         self.E_cap = None
+        self.E = None                              # edges inside the cutoff at the last call (diagnostics)
         self.Ec_cap = 0
         self.prep = None
         self.types0 = None
@@ -216,10 +228,16 @@ class SkinNeighborList:
 
     def _build(self, pos, cell, pbc):
         from dynamis_state import radius_graph_pbc_cuda
+        nr, nt = self.n_rows, self.n_tgt
+        pr = pos if nr == pos.shape[0] else pos[:nr]
         with torch.no_grad():
             ei, off, _ = radius_graph_pbc_cuda(
-                data=type("Data", (object,), {"pos": pos, "cell": cell, "natoms": [pos.shape[0]], "pbc": pbc})(),
+                data=type("Data", (object,), {"pos": pr, "cell": cell, "natoms": [nr], "pbc": pbc})(),
                 radius=self.cutoff + self.skin, max_num_neighbors_threshold=0, enforce_max_neighbors_strictly=False)
+            if nt < nr:
+                # owned targets only (the list is grouped by target: a target filter keeps the grouping)
+                keep = ei[1] < nt
+                ei, off = ei[:, keep], off[keep]
         N, Ec = pos.shape[0], ei.shape[1]
         dev = pos.device
         if self.cand is None or Ec > self.Ec_cap or N != self.N:
@@ -261,12 +279,20 @@ class SkinNeighborList:
         chg = (cell[0] != self.cell0).any()
         return torch.stack([dmax2.double(), cnt.double(), chg.double()]), keep, off
 
-    def __call__(self, pos, cell, pbc, types=None):
+    def __call__(self, pos, cell, pbc, types=None, n_rows=None, n_tgt=None, token=None):
+        """n_rows: candidate rows (default all), n_tgt: owned target rows (default n_rows), token: the caller's halo
+        identity (a change forces a rebuild: new ghost set / row order)."""
         self.stats["calls"] += 1
         self.types0 = None if types is None else types.detach().clone()   # atom types the eager call loads
         pos = pos.detach()
+        nr = pos.shape[0] if n_rows is None else int(n_rows)
+        nt = nr if n_tgt is None else int(n_tgt)
         with torch.no_grad():
-            if self.cand is None or pos.shape[0] != self.N:
+            # a repartition (the caller's graph re-captures anyway). Not n_rows alone: a halo rebuild that fits the
+            # padded ghost block changes only the real rows and needs no re-capture
+            resized = self.cand is None or pos.shape[0] != self.N or nt != self.n_tgt
+            if resized or (nr, nt) != (self.n_rows, self.n_tgt) or token != self.token:
+                self.n_rows, self.n_tgt, self.token = nr, nt, token
                 self._build(pos, cell, pbc)
             f, keep, off = self._measure_dev(pos, cell)
             h = f.tolist()                            # the one host sync per call
@@ -275,13 +301,22 @@ class SkinNeighborList:
                 f, keep, off = self._measure_dev(pos, cell)
                 h = f.tolist()
             E = int(h[1])
+            from dynamis_model.nnp.uma_fused.graphed_predict import ECAP_REFIT_PAD
+            E_refit = int(E * max(self.pad, ECAP_REFIT_PAD)) + 1
             if self.E_cap is None or E > self.E_cap:
                 self.E_cap = int(E * self.pad) + 1
                 self.stats["grows"] += 1
                 self.prep = None
-            return self._compact(keep, off, pos.shape[0]) + (self.E_cap, E)
+            elif resized and E_refit < self.E_cap:
+                # re-fit at a repartition: padding edges are real work in every kernel
+                self.E_cap = E_refit
+                self.stats["shrinks"] = self.stats.get("shrinks", 0) + 1
+                self.prep = None
+            self.E = E
+            return self._compact(keep, off, self.n_tgt) + (self.E_cap, E)
 
     def _compact(self, keep, off, N, out_ei=None, out_off=None):
+        """N: the target rows (every kept edge's target is < N); padding self-loops go on [0, N)"""
         s, t = self.cand
         dev = keep.device
         E_cap = self.E_cap
@@ -315,47 +350,58 @@ class SkinNeighborList:
         cs = next(iter(edge_block._CAP.values()), None)
         return (gp.ncapture, id(gp.graph), id(cs), cs and cs["gen"], self.E_cap, self.Ec_cap, id(self.cand))
 
-    def fast_call(self, pos, cell, gp, pbc=None, types=None):
+    def fast_call(self, pos, cell, gp, pbc=None, types=None, token=None):
         """whole-call result dict (graph-owned) or None (-> caller runs the eager path). Requires a previous eager
-        call that left gp with a graph at E_cap == self.E_cap."""
+        call that left gp with a graph at E_cap == self.E_cap.
+        Several ranks (gp.agree set): the graph segments hold collectives (balance_channels) and the halo pushes run
+        between them, so every rank must take the same branch: all ranks call fast_call at the same calls (the caller's
+        condition depends on collective state only) and agree on replay vs. eager fallback with one collective."""
         from dynamis_model.nnp.uma_fused import edge_block
-        if (self.cand is None or gp.graph is None or gp.key is None or gp.E_cap != self.E_cap
-                or pos.shape[0] != self.N or len(edge_block._CAP) != 1):
-            return None
-        sp = gp.inputs["pos"]
-        if sp.shape != pos.shape or sp.dtype != pos.dtype:
-            return None
-        key = self._prep_key(gp)
-        if self.prep is None or self.prep[0] != key:
-            self._capture_prep(gp, cell, key)
-        _, g, hf, hc, scell = self.prep
-        with torch.no_grad():
-            sp.copy_(pos)
-            scell.copy_(cell)
-            g.replay()
-            torch.cuda.current_stream().synchronize()          # the one sync: flags of this call's list
-        if hf[0] > (0.5 * self.skin) ** 2 and pbc is not None and not hf[2]:
-            # skin exceeded: rebuild the candidates in place (same buffers -> same prep graph) and replay prep again.
-            # The whole-call graph's other static inputs (atomic numbers, ...) are not refreshed on this path: if the
-            # atoms were re-ordered (repartition) -> eager path
-            if types is None or self.types0 is None or not torch.equal(types, self.types0):
-                self.stats["fast_fallback"] += 1
-                return None
-            self._build(pos, cell, pbc)
-            if self.prep is None:                          # candidate capacity outgrown -> eager path re-captures
-                self.stats["fast_fallback"] += 1
-                return None
-            with torch.no_grad():
-                g.replay()
-                torch.cuda.current_stream().synchronize()
-            self.stats["fast_rebuilds"] = self.stats.get("fast_rebuilds", 0) + 1
-        if hf[0] > (0.5 * self.skin) ** 2 or hf[2] or hf[1] > self.E_cap or hc[2] or hc[3]:
+        ok = not (self.cand is None or gp.graph is None or gp.key is None or gp.E_cap != self.E_cap
+                  or pos.shape[0] != self.N or len(edge_block._CAP) != 1 or token != self.token)
+        if ok:
+            sp = gp.inputs["pos"]
+            ok = sp.shape == pos.shape and sp.dtype == pos.dtype
+        if ok:
+            ok = self._fast_prep(pos, cell, gp, pbc, types)
+        if gp.agree is not None:
+            ok = not gp.agree(not ok)
+        if not ok:
             self.stats["fast_fallback"] += 1
             return None
         gp.graph.replay()
         self.stats["calls"] += 1
         self.stats["fast"] += 1
         return gp.out
+
+    def _fast_prep(self, pos, cell, gp, pbc, types):
+        """prep graph (measure + compaction into gp's static edge buffers + tile re-pack) and its one sync;
+        True if gp's graph may be replayed on the result"""
+        key = self._prep_key(gp)
+        if self.prep is None or self.prep[0] != key:
+            self._capture_prep(gp, cell, key)
+        _, g, hf, hc, scell = self.prep
+        thr = (0.5 * self.skin) ** 2
+        with torch.no_grad():
+            gp.inputs["pos"].copy_(pos)
+            scell.copy_(cell)
+            g.replay()
+            torch.cuda.current_stream().synchronize()          # the one sync: flags of this call's list
+        if hf[0] > thr and pbc is not None and not hf[2]:
+            # skin exceeded: rebuild the candidates in place (same buffers -> same prep graph) and replay prep again.
+            # The whole-call graph's other static inputs (atomic numbers, ...) are not refreshed on this path: if the
+            # atoms were re-ordered (repartition) -> eager path
+            if types is None or self.types0 is None or not torch.equal(types, self.types0):
+                return False
+            self._build(pos, cell, pbc)
+            if self.prep is None:                          # candidate capacity outgrown -> eager path re-captures
+                return False
+            with torch.no_grad():
+                g.replay()
+                torch.cuda.current_stream().synchronize()
+            self.stats["fast_rebuilds"] = self.stats.get("fast_rebuilds", 0) + 1
+        self.E = int(hf[1])
+        return not (hf[0] > thr or hf[2] or hf[1] > self.E_cap or hc[2] or hc[3])
 
     def _capture_prep(self, gp, cell, key):
         from dynamis_model.nnp.uma_fused import edge_block
@@ -368,7 +414,7 @@ class SkinNeighborList:
 
         def body():
             f, keep, off = self._measure_dev(sp, scell)
-            self._compact(keep, off, self.N, sei, soff)
+            self._compact(keep, off, self.n_tgt, sei, soff)
             topo.update(sei)
             hf.copy_(f, non_blocking=True)
             hc.copy_(topo.d["counts"], non_blocking=True)
