@@ -10,7 +10,7 @@ import warnings
 import pytest
 import torch
 
-from dynamis.simulator import _initialize_velocities
+from dynamis.simulator import _initialize_velocities, _rank_seed
 from dynamis_state import MolecularInfo, sample_maxwell_boltzmann
 
 T_K = 300.0
@@ -54,3 +54,10 @@ def test_zero_temperature_keeps_a_zero_start():
     info = _molecular_info(torch.zeros(len(_TYPES), 3))
     _initialize_velocities(info, 0.0, seed=0)
     assert torch.equal(info.atom_velocities, torch.zeros(len(_TYPES), 3))
+
+
+def test_rank_seeds_distinct_across_seeds_and_ranks():
+    """Every (seed, rank) pair gets its own integrator seed, including
+    replicas run with consecutive seeds."""
+    seeds = {_rank_seed(seed, rank) for seed in range(64) for rank in range(1024)}
+    assert len(seeds) == 64 * 1024

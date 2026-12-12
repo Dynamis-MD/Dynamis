@@ -19,9 +19,23 @@ class Langevin(DynamisIntegrator):
         self.kT = kT
         self.cpp_integrator = LangevinIntegrator()
         self.prev_forces = None
+        self._generator = None
 
     def reset(self) -> None:
         self.prev_forces = None
+
+    def seed(self, seed: int, device: torch.device) -> None:
+        # A private generator: the default one is seeded identically on every rank,
+        # which gives atoms in the same local row on different ranks the same kicks.
+        self._generator = torch.Generator(device=device)
+        self._generator.manual_seed(seed)
+
+    def _noise(self, like: torch.Tensor) -> torch.Tensor:
+        if self._generator is None:
+            return torch.randn_like(like)
+        return torch.randn(
+            like.shape, dtype=like.dtype, device=like.device, generator=self._generator
+        )
 
     def halfstep1_(
         self,
@@ -95,7 +109,7 @@ class Langevin(DynamisIntegrator):
             step_size = self.dt
 
         # Langevin requires normally distributed noise for thermal kicks
-        noise1 = torch.randn_like(state.atom_velocities)
+        noise1 = self._noise(state.atom_velocities)
         atom_masses = per_atom_masses(state.atom_types)
 
         if self.prev_forces is None:
@@ -118,7 +132,7 @@ class Langevin(DynamisIntegrator):
         self.prev_forces = atom_forces
 
         # Second random noise draw for the second half-step
-        noise2 = torch.randn_like(state.atom_velocities)
+        noise2 = self._noise(state.atom_velocities)
         # Timed in C++ (langevin_integrator.cu), nested inside integrator_step
         self.halfstep2_(
             state.atom_velocities,
