@@ -121,6 +121,23 @@ Large systems (> 1M packed edges) share one graph memory pool (`DYNAMIS_UMA_SHAR
   NaN). `GraphedPredict` raises on an empty neighbour list (typically non-finite positions after a NaN step) and on a
   non-finite result at (re-)capture.
 
+### Lean path (`compile=False`)
+
+With `fused=True` and `inference_settings.compile=False` the backbone forward is `lean_backbone.lean_forward`: no
+`torch.compile` anywhere. Every node-side op of a layer (norm_1, halo push, fused edge op, residual, norm_2, gate MLP,
+SO(3) linears, gating, charge balance) is one `autograd.Function` with a hand-written backward (`node_ops`: Triton
+kernels + cuBLAS FP16 GEMMs); the radial MLPs (`edge_mlp_ops`) and the edge geometry (`geo_ops`: distance, Wigner D,
+envelope) are one Function each. All shapes are runtime arguments, so
+* several ranks: the halo push is a plain call inside the Function. Under `torch.compile` it is a graph break in the
+  layer loop, which makes dynamo run the backbone's top-level forward eagerly (extra copies, adds and fills between
+  the compiled blocks);
+* a repartition or halo rebuild never recompiles anything (the whole-call CUDA graph is re-captured when N changes,
+  as before).
+
+Each layer pushes its norm_1 output (the only ghost data a block reads), so the blocks carry owned rows only. Same
+numerics as the compiled fused path up to fp32 summation order. Requirements: uma-s, single system, the fixed Wigner
+frame (default), a replay-safe exchanger on several ranks (whole-call graph).
+
 ## 4. Precision
 
 FP16 operands with fp32 accumulation everywhere in the edge block (same mantissa width as TF32);
@@ -174,7 +191,7 @@ Environment only (read once at import):
 | `DYNAMIS_COMPILE_CACHE` | `1` | `0`: leave torch's cache location / switches alone |
 | `DYNAMIS_DATA_DIR`, `DYNAMIS_TEST_LARGE` | - | tests: structure directory; `1` runs the 32k-atom test |
 
-## 7. Performance (GB200, one GPU, CH4/O2 mixed, `benchmarks/uma_fused/dist_bench.py --fused --graph`)
+## 7. Performance (GB200, one GPU, CH4/O2 mixed, `fused=True, fused_graph=True`)
 
 | system | E | ms / call (fused graph) | stock UMAModel (turbo) |
 |---|---|---|---|
@@ -189,8 +206,8 @@ K2 alone (16k-like synthetic graph, 4,877 tiles): 0.99 ms.
 * `test_uma_fused_edge_block.py`: op fwd + bwd vs fp64 autograd on synthetic weights / graphs, bitwise repeat,
   neighbour-list change within capacity (epoch and identity), capacity growth, degree > 128 error.
 * `test_uma_fused_small_kernels.py`: Wigner l = 2 and EDE vs fairchem in fp64, GPU packer validity and flags.
-* `test_uma_fused_model.py`: `UMAModel` fused graph vs stock on `ch4_2k_splited.xyz` over neighbour-list changes,
-  bitwise repeat (`DYNAMIS_DATA_DIR`, default `experiments/exp_datasets/baselines`).
+* `test_uma_fused_model.py`: `UMAModel` fused graph (compiled and lean) vs stock on `ch4_2k_splited.xyz` over
+  neighbour-list changes, bitwise repeat (`DYNAMIS_DATA_DIR`, default `experiments/exp_datasets/baselines`).
 
 ## 9. Files (`dynamis_model/src/dynamis_model/nnp/uma_fused/`, lines)
 
@@ -211,4 +228,8 @@ K2 alone (16k-like synthetic graph, 4,877 tiles): 0.99 ms.
 | `fairchem_patches.py` | 153 | radial fold, RMS-norm / gate / EDE patches of the fairchem backbone |
 | `fp16_patches.py` | 153 | FP16 GEMMs outside the edge op, exact Wigner switch |
 | `graphed_predict.py` | 412 | whole-predict and piecewise CUDA graphs with padded edges |
+| `lean_backbone.py` | 240 | lean path (`compile=False`): per-layer autograd Functions, `enable_lean`, `lean_forward` |
+| `node_ops.py` | 354 | lean path: rms_sh norm, gate, residual kernels (Triton fwd / bwd), SO(3) GEMMs |
+| `edge_mlp_ops.py` | 235 | lean path: radial MLPs of the 4 layers + EDE (FP16 GEMMs, LayerNorm + SiLU kernels) |
+| `geo_ops.py` | 340 | lean path: edge geometry (distance, quaternion, Wigner D, envelope) fwd / bwd |
 

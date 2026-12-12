@@ -1441,6 +1441,30 @@ void IPCExchanger::clear_watchdog_flags()
     watchdog_global_.reset();
 }
 
+void IPCExchanger::fill_dev_meta(DevPushMeta &m) const
+{
+    m.send_idx = (send_local_indices_.defined() && send_local_indices_.numel() > 0)
+            ? send_local_indices_.data_ptr<int64_t>()
+            : nullptr;
+    m.send_off = send_offsets_.data_ptr<int64_t>();
+    m.recv_off = recv_offsets_.data_ptr<int64_t>();
+    m.fwd = reinterpret_cast<const PushTarget *>(fwd_targets_.data_ptr());
+    m.bwd = reinterpret_cast<const PushTarget *>(bwd_targets_.data_ptr());
+    m.my_counter = local_counter_;
+    m.peer_words = sync_word_ptrs_.data_ptr<int64_t>();
+    m.wd_local = (watchdog_local_.defined() && sync_word_ptrs_.defined())
+            ? watchdog_local_.data_ptr<int32_t>()
+            : nullptr;
+    m.wd_global = (watchdog_global_.defined() && sync_word_ptrs_.defined())
+            ? watchdog_global_.data_ptr<int32_t>()
+            : nullptr;
+    m.num_local = num_local_;
+    m.total_send = total_send_;
+    m.total_recv = total_recv_;
+    m.world_size = world_size_;
+    m.rank = rank_;
+}
+
 void IPCExchanger::build_sync_word_ptrs()
 {
     std::vector<int64_t> ptrs(world_size_, 0);

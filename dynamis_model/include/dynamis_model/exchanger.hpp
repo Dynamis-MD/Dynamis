@@ -20,6 +20,34 @@ struct PushTarget {
     int64_t send_count;     // number of atoms to push to this peer
 };
 
+// Device-resident push state for the replay-safe ("device sync") push path
+// (FeatureExchanger::*_dev). Everything a push depends on that can change between calls lives here
+// (or behind a pointer stored here): the generation counter (my_counter[0], bumped by a kernel),
+// the halo maps / push targets / sizes (refreshed by FeatureExchanger::refresh_dev_meta after every
+// setup), the buffer bases. A CUDA graph that contains *_dev pushes therefore stays valid across
+// replays and across halo rebuilds that keep num_local and the output row count; only the address
+// of this struct is baked into the graph (it never moves for the life of the FeatureExchanger).
+struct DevPushMeta {
+    float *x_buf;              // own x_buffer, slot 0 base
+    int64_t x_slot_stride;     // floats between slots (0: single slot)
+    float *g_buf;              // own grad_recv_buffer, slot 0 base
+    int64_t g_slot_stride;
+    const int64_t *send_idx;   // [total_send] local row of every sent atom
+    const int64_t *send_off;   // [W+1]
+    const int64_t *recv_off;   // [W+1]
+    const PushTarget *fwd;     // [W]
+    const PushTarget *bwd;     // [W]
+    uint32_t *my_counter;      // own sync words: [0] generation, [1 + (g & 1)] drift-watchdog flag
+    const int64_t *peer_words; // [W] base of every rank's sync words (own included), 0 = none
+    const int32_t *wd_local;   // drift-watchdog flags, nullptr = off
+    int32_t *wd_global;
+    int64_t num_local;
+    int64_t total_send;
+    int64_t total_recv;
+    int64_t world_size;
+    int64_t rank;
+};
+
 // Check if fabric handles (CU_MEM_HANDLE_TYPE_FABRIC / multi-node NVLink) are supported.
 bool supports_fabric_handles(int device_id = -1);
 
@@ -156,6 +184,17 @@ public:
     static constexpr int kSyncWords = 4;
     void set_watchdog_flags(torch::Tensor local_flag, torch::Tensor global_flag) override;
     void clear_watchdog_flags() override;
+
+    // --- Device-sync push path (see DevPushMeta) ---
+    // Fill the backend part of a DevPushMeta (maps, targets, counters, watchdog flags, sizes).
+    void fill_dev_meta(DevPushMeta &m) const;
+    bool sync_ready() const
+    {
+        return sync_setup_ && local_counter_ != nullptr && sync_word_ptrs_.defined();
+    }
+    // Host-side count of device-sync pushes launched (push_count() / counter-reset bookkeeping
+    // only; the generation the peers wait on is the device word, bumped by the sync kernel).
+    void note_device_push() { ++call_counter_; }
 
     void teardown() override;
 
@@ -303,6 +342,17 @@ public:
 
     torch::Tensor feature_push_backward(const torch::Tensor &grad_output);
 
+    // --- Replay-safe push (device-side generation counter and halo state; capturable) ---
+    // forward:  [num_local, F] -> [n_out, F] = local rows | ghost rows (total_recv, read on device)
+    //           | padding rows (copies of row 0) up to n_out (-1: num_local + total_recv).
+    // backward: [>= num_local + total_recv, F] -> [num_local, F] (rows past the real ghosts are
+    //           ignored).
+    // Used by feature_push_forward/backward whenever the device state is set up (two-slot setup).
+    torch::Tensor feature_push_forward_dev(const torch::Tensor &local_features, int64_t n_out = -1);
+    torch::Tensor feature_push_backward_dev(const torch::Tensor &grad_output);
+    bool replay_safe() const { return dev_meta_ready_; }
+    void refresh_dev_meta();
+
     torch::Tensor feature_push_backward(
         const torch::Tensor &grad_output,
         const torch::IntArrayRef &grad_input_shape,
@@ -315,8 +365,15 @@ public:
     void set_watchdog_flags(torch::Tensor local_flag, torch::Tensor global_flag)
     {
         backend_->set_watchdog_flags(local_flag, global_flag);
+        if (dev_meta_ready_)
+            refresh_dev_meta();
     }
-    void clear_watchdog_flags() { backend_->clear_watchdog_flags(); }
+    void clear_watchdog_flags()
+    {
+        backend_->clear_watchdog_flags();
+        if (dev_meta_ready_)
+            refresh_dev_meta();
+    }
 
     void teardown();
     bool is_setup() const { return backend_ && backend_->is_setup(); }
@@ -369,6 +426,12 @@ private:
     int64_t total_recv_ = 0;
     int64_t max_feature_dim_ = 0;
     int64_t num_slots_ = 2;
+    int64_t world_size_ = 1;
+
+    // device-sync push path
+    bool dev_meta_ready_ = false;
+    DevPushMeta *dev_meta_ =
+            nullptr; // allocated once, never moves (address baked into CUDA graphs)
 
     torch::Tensor send_local_indices_;
     torch::Tensor x_buffer_;         // [num_slots_ * max(1, N_local + N_ghost), max_feature_dim_]

@@ -391,6 +391,19 @@ class GPUDirectExchanger(Exchanger):
     def buffer_growth_factor(self) -> float:
         return self.exchanger.buffer_growth_factor()
 
+    @property
+    def replay_safe(self) -> bool:
+        """True when the pushes use the device-side generation counter and halo state (FeatureExchanger *_dev):
+        a CUDA graph may then contain the pushes and stays valid across replays and halo rebuilds (UMAModel then
+        captures the whole call instead of piecewise)."""
+        return bool(self.is_ipc_setup and not self._is_single_rank() and self.exchanger.replay_safe())
+
+    def _capture_flags(self) -> None:
+        # the drift flag's device->host copy + event must not be frozen into a graph: an eager push (positions, every
+        # call) carries it
+        if self._wired_flags is not None and not torch.cuda.is_current_stream_capturing():
+            self._wired_flags.capture()
+
     def reset_buffers(self) -> None:
         """Tear down C++ transport buffers and reset setup state."""
         self.exchanger.teardown()
@@ -408,8 +421,7 @@ class GPUDirectExchanger(Exchanger):
     ) -> torch.Tensor:
         self._wire_drift_flags(features_to_push.device)
         out = self.exchanger.feature_push_forward(features_to_push)
-        if self._wired_flags is not None:
-            self._wired_flags.capture()
+        self._capture_flags()
         return out
 
     def feature_push_backward_impl(
@@ -579,6 +591,12 @@ class PaddedGPUDirectExchanger(GPUDirectExchanger):
         self.pad_rows = torch.arange(self.n_real, self.n_full, device=dev)
 
     def feature_push_impl(self, features_to_push, partition_info):
+        if self.n_full is not None and self.exchanger.replay_safe():
+            # device-sync push: ghost rows and the padding (copies of row 0) up to n_full written on device
+            self._wire_drift_flags(features_to_push.device)
+            out = self.exchanger.feature_push_forward_dev(features_to_push.contiguous(), self.n_full)
+            self._capture_flags()
+            return out
         out = super().feature_push_impl(features_to_push, partition_info)
         if self.n_full is None or self.n_full == out.shape[0]:
             return out
@@ -589,6 +607,9 @@ class PaddedGPUDirectExchanger(GPUDirectExchanger):
         return padded
 
     def feature_push_backward_impl(self, grad_output, input_feature_shape, partition_info):
+        if self.n_full is not None and self.exchanger.replay_safe() and grad_output.shape[0] == self.n_full:
+            self._wire_drift_flags(grad_output.device)
+            return self.exchanger.feature_push_backward_dev(grad_output.contiguous())   # pad rows ignored on device
         if self.n_full is not None and grad_output.shape[0] == self.n_full != self.n_real:
             grad_output = grad_output[: self.n_real]
         return super().feature_push_backward_impl(grad_output, input_feature_shape, partition_info)

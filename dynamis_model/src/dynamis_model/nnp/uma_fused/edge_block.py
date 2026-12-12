@@ -45,6 +45,9 @@ CAP_HEADROOM = float(os.environ.get("DYNAMIS_UMA_CAP_HEADROOM", "1.15"))
 # several ranks with the padded halo: multi-GPU MD regrows the padded ghost capacity, ~+10 %)
 CAP_N_HEADROOM = float(os.environ.get("DYNAMIS_UMA_CAP_N_HEADROOM", str(CAP_HEADROOM)))
 _CAP = {}                  # device -> shared capacity state (topology + per-edge buffer sizes)
+# at a whole-call re-capture the capacity is re-allocated to fit when it exceeds the fitted one (E * CAP_HEADROOM) by
+# more than this factor (several fused kernels work on all capacity rows; a re-allocation re-compiles the CuTe kernels)
+CAP_SHRINK = 1.05
 
 # one CUDA-graph memory pool shared by all blocks' graphs above this many packed edges (large systems: per-block pools
 # would hold L copies of the transients). DYNAMIS_UMA_SHARED_POOL: auto (default) | 1 always | 0 never
@@ -105,11 +108,13 @@ class FusedEdgeBlock:
 
 
 # ------------------------------------------------------------------------------------------------ capacity topology
-def _cap_topology(dev, edge_index, N, n_headroom=None):
+def _cap_topology(dev, edge_index, N, n_headroom=None, shrink=False):
+    """shrink: also re-allocate when the edge capacity is oversized by > CAP_SHRINK (callers that re-capture anyway)"""
     from dynamis_model.nnp.uma_fused.gpu_pack import GPUTopology, pack_node_tiles_gpu
     E = edge_index.shape[1]
     cs = _CAP.get(dev)
-    if cs is None or E > cs["E_cap"] or N > cs["N_cap"]:
+    oversized = shrink and cs is not None and (int(E * CAP_HEADROOM) + 1) * CAP_SHRINK < cs["E_cap"]
+    if cs is None or E > cs["E_cap"] or N > cs["N_cap"] or oversized:
         E_cap = int(E * CAP_HEADROOM) + 1
         if n_headroom is None:
             n_headroom = cs["n_headroom"] if cs is not None else CAP_N_HEADROOM
@@ -120,7 +125,7 @@ def _cap_topology(dev, edge_index, N, n_headroom=None):
         tile_cap = int(T * CAP_HEADROOM) + 1
         cs = dict(E_cap=E_cap, N_cap=N_cap, n_headroom=n_headroom, gen=(cs["gen"] + 1 if cs else 0),
                   topo=GPUTopology(tile_cap, N_cap, dev), ei=None, ver=None, ep=None, pending=None, upd=0,
-                  geo=None)
+                  geo=None, shrinks=(cs.get("shrinks", 0) if cs else 0) + int(oversized))
         _CAP[dev] = cs
     ep = _TOPO_EPOCH[0]
     same = (cs["ei"] is edge_index and cs["ver"] == edge_index._version) or (ep is not None and cs["ep"] == ep)
@@ -260,6 +265,16 @@ def _fwd_body(blk, gs):
     return out, sz, sg
 
 
+def hbuf_for(blk, edge_index, N):
+    """lean path: the block's fixed-address radial buffer h [Ep, 128] at the current capacity, so the fused radial MLP
+    writes its rows [0, E) in place (no copy in _fwd); the rows behind keep their content, as with the copy"""
+    cs = _cap_topology(blk.device, edge_index, N, blk.n_headroom)
+    n = cs["topo"].d["slot"].numel()
+    if blk._hbuf is None or blk._hbuf.shape[0] != n:
+        blk._hbuf = torch.zeros(n, 128, device=blk.device, dtype=torch.float32)
+    return blk._hbuf
+
+
 def _fwd(blk, x, edge_index, wigner, wigner_inv_env, h):
     dev = blk.device
     N, E = x.shape[0], edge_index.shape[1]
@@ -281,7 +296,8 @@ def _fwd(blk, x, edge_index, wigner, wigner_inv_env, h):
     n = gs["r"].shape[0]     # K0r reads h at a fixed address
     if blk._hbuf is None or blk._hbuf.shape[0] != n:
         blk._hbuf = torch.zeros(n, 128, device=dev, dtype=torch.float32)
-    blk._hbuf[:h.shape[0]].copy_(h.detach())
+    if h.data_ptr() != blk._hbuf.data_ptr():     # lean path: the radial MLP wrote h into the buffer (hbuf_for)
+        blk._hbuf[:h.shape[0]].copy_(h.detach())
     if torch.cuda.is_current_stream_capturing():
         out, sz, sg = _fwd_body(blk, gs)     # outer capture: record the kernels directly
     else:
@@ -343,7 +359,10 @@ def _bwd_body(blk, gs, sz, sg, num_out):
 
 def _bwd(blk, state, dOut):
     gs, N, E = state["gs"], state["N"], state["E"]
-    gs["dout"][:N].copy_(dOut)
+    # dOut may cover only the first rows (lean path: owned targets). The rows behind keep their content and are not
+    # used: every edge of that path targets an owned atom (UMAModel drops ghost-target edges)
+    if dOut.data_ptr() != gs["dout"].data_ptr():     # lean path: the norm backward wrote it in place
+        gs["dout"][:dOut.shape[0]].copy_(dOut)
     sz, sg = state["save"]
     Ec = gs["d"].shape[0]     # per-edge outputs at capacity rows (>= E_cap); views [:E] returned
     if torch.cuda.is_current_stream_capturing():

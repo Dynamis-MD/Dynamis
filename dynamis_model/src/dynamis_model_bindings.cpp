@@ -98,6 +98,16 @@ PYBIND11_MODULE(dynamis_model_impl, m)
                          &dynamis_model::FeatureExchanger::feature_push_backward),
                  "Push feature gradients backward to neighbors", py::arg("grad_output"),
                  py::arg("grad_input_shape"), py::arg("partition_info"))
+            .def("feature_push_forward_dev",
+                 &dynamis_model::FeatureExchanger::feature_push_forward_dev,
+                 "Replay-safe push (device-side generation and halo state); n_out pads with copies "
+                 "of row 0",
+                 py::arg("local_features"), py::arg("n_out") = -1)
+            .def("feature_push_backward_dev",
+                 &dynamis_model::FeatureExchanger::feature_push_backward_dev,
+                 py::arg("grad_output"))
+            .def("replay_safe", &dynamis_model::FeatureExchanger::replay_safe)
+            .def("refresh_dev_meta", &dynamis_model::FeatureExchanger::refresh_dev_meta)
             // --- IPC configuration & legacy helpers ---
             .def_static("supports_fabric_handles",
                         &dynamis_model::FeatureExchanger::supports_fabric_handles,

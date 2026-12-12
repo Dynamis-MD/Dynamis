@@ -8,6 +8,14 @@
 namespace dynamis_model
 {
 
+void launch_dev_push(bool forward, const float *src, const DevPushMeta *m, int64_t F,
+                     int64_t rows_cap, cudaStream_t stream);
+void launch_dev_sync(const DevPushMeta *m, int64_t world_size, cudaStream_t stream);
+void launch_dev_gather_ghosts(float *out, const float *row0, const DevPushMeta *m,
+                              int64_t num_local, int64_t n_out, int64_t F, cudaStream_t stream);
+void launch_dev_index_add(float *gin, const DevPushMeta *m, int64_t F, int64_t rows_cap,
+                          cudaStream_t stream);
+
 FeatureExchanger::FeatureExchanger(const std::string &backend_type)
 {
     if (backend_type.empty() || backend_type == "ipc") {
@@ -22,6 +30,8 @@ FeatureExchanger::~FeatureExchanger()
 {
     if (is_setup())
         teardown();
+    if (dev_meta_)
+        cudaFree(dev_meta_);
 }
 
 std::vector<uint8_t> FeatureExchanger::prepare_setup(
@@ -38,6 +48,7 @@ std::vector<uint8_t> FeatureExchanger::prepare_setup(
     auto cpu_ro = partition_info.recv_offsets.to(torch::kCPU, torch::kInt64).contiguous();
 
     num_local_ = partition_info.partition_indices.numel();
+    world_size_ = world_size;
     total_send_ = cpu_so.data_ptr<int64_t>()[world_size];
     total_recv_ = cpu_ro.data_ptr<int64_t>()[world_size];
     num_slots_ = 2;
@@ -57,10 +68,100 @@ void FeatureExchanger::complete_setup(const std::vector<std::vector<uint8_t>> &a
 {
     TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
     backend_->connect(all_rank_metadata);
+    refresh_dev_meta();
+}
+
+void FeatureExchanger::refresh_dev_meta()
+{
+    dev_meta_ready_ = false;
+    if (num_slots_ < 2)
+        return;
+    auto *ipc = dynamic_cast<IPCExchanger *>(backend_.get());
+    if (ipc == nullptr || !ipc->is_setup() || !ipc->sync_ready() || !x_buffer_.defined() ||
+        !grad_recv_buffer_.defined())
+        return;
+    auto dev = x_buffer_.device();
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(dev.index()).stream();
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream, &cap);
+    TORCH_CHECK(cap == cudaStreamCaptureStatusNone,
+                "FeatureExchanger: halo push state changed during a CUDA-graph capture (setup / "
+                "drift-flag wiring "
+                "must happen outside the capture)");
+    DevPushMeta h{ };
+    ipc->fill_dev_meta(h);
+    h.x_buf = x_buffer_.data_ptr<float>();
+    h.x_slot_stride = (x_buffer_.size(0) / num_slots_) * x_buffer_.size(1);
+    h.g_buf = grad_recv_buffer_.data_ptr<float>();
+    h.g_slot_stride = (grad_recv_buffer_.size(0) / num_slots_) * grad_recv_buffer_.size(1);
+    if (dev_meta_ == nullptr) {
+        auto err = cudaMalloc(reinterpret_cast<void **>(&dev_meta_), sizeof(DevPushMeta));
+        TORCH_CHECK(err == cudaSuccess,
+                    "cudaMalloc(DevPushMeta) failed: ", cudaGetErrorString(err));
+    }
+    // stream-ordered after every earlier push / graph replay that still reads the old state
+    auto err = cudaMemcpyAsync(dev_meta_, &h, sizeof(h), cudaMemcpyHostToDevice, stream);
+    TORCH_CHECK(err == cudaSuccess, "DevPushMeta upload failed: ", cudaGetErrorString(err));
+    err = cudaStreamSynchronize(stream);
+    TORCH_CHECK(err == cudaSuccess, "DevPushMeta upload sync failed: ", cudaGetErrorString(err));
+    dev_meta_ready_ = true;
+}
+
+torch::Tensor FeatureExchanger::feature_push_forward_dev(const torch::Tensor &local_features,
+                                                         int64_t n_out)
+{
+    TORCH_CHECK(replay_safe(), "FeatureExchanger: device-sync push not set up");
+    TORCH_CHECK(local_features.dim() == 2 && local_features.size(0) == num_local_ &&
+                        local_features.scalar_type() == torch::kFloat && local_features.is_cuda(),
+                "local_features must be float32 CUDA [num_local=", num_local_, ", F], got ",
+                local_features.sizes());
+    const int64_t F = local_features.size(1);
+    TORCH_CHECK(F > 0 && F <= max_feature_dim_, "feature_dim ", F, " not in [1, ", max_feature_dim_,
+                "]");
+    if (n_out < 0)
+        n_out = num_local_ + total_recv_;
+    TORCH_CHECK(n_out >= num_local_ + total_recv_, "n_out (", n_out, ") < num_local + total_recv (",
+                num_local_ + total_recv_, ")");
+    TORCH_CHECK(num_local_ > 0 || n_out == total_recv_, "padding rows need a local row 0");
+    auto *ipc = static_cast<IPCExchanger *>(backend_.get());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(local_features.device().index()).stream();
+    auto x = local_features.contiguous();
+    auto out = torch::empty({ n_out, F }, x.options());
+    if (num_local_ > 0)
+        out.narrow(0, 0, num_local_).copy_(x);
+    launch_dev_push(true, x.data_ptr<float>(), dev_meta_, F, ipc->grad_capacity_rows(), stream);
+    launch_dev_sync(dev_meta_, world_size_, stream);
+    launch_dev_gather_ghosts(out.data_ptr<float>(), x.data_ptr<float>(), dev_meta_, num_local_,
+                             n_out, F, stream);
+    ipc->note_device_push();
+    return out;
+}
+
+torch::Tensor FeatureExchanger::feature_push_backward_dev(const torch::Tensor &grad_output)
+{
+    TORCH_CHECK(replay_safe(), "FeatureExchanger: device-sync push not set up");
+    TORCH_CHECK(grad_output.dim() == 2 && grad_output.size(0) >= num_local_ + total_recv_ &&
+                        grad_output.scalar_type() == torch::kFloat && grad_output.is_cuda(),
+                "grad_output must be float32 CUDA [>= num_local + total_recv = ",
+                num_local_ + total_recv_, ", F], got ", grad_output.sizes());
+    const int64_t F = grad_output.size(1);
+    TORCH_CHECK(F > 0 && F <= max_feature_dim_, "feature_dim ", F, " not in [1, ", max_feature_dim_,
+                "]");
+    auto *ipc = static_cast<IPCExchanger *>(backend_.get());
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(grad_output.device().index()).stream();
+    auto g = grad_output.contiguous();
+    launch_dev_push(false, g.data_ptr<float>(), dev_meta_, F, ipc->x_capacity_rows(), stream);
+    auto grad_input = g.narrow(0, 0, num_local_).clone();
+    launch_dev_sync(dev_meta_, world_size_, stream);
+    launch_dev_index_add(grad_input.data_ptr<float>(), dev_meta_, F, ipc->grad_capacity_rows(),
+                         stream);
+    ipc->note_device_push();
+    return grad_input;
 }
 
 void FeatureExchanger::teardown()
 {
+    dev_meta_ready_ = false;
     if (backend_)
         backend_->teardown();
     x_buffer_.reset();
@@ -72,6 +173,8 @@ torch::Tensor FeatureExchanger::feature_push_forward(const torch::Tensor &local_
 {
     TORCH_CHECK(is_setup(),
                 "FeatureExchanger: not set up. Call prepare_setup()/complete_setup() first.");
+    if (replay_safe())
+        return feature_push_forward_dev(local_features, -1);
     TORCH_CHECK(local_features.dim() == 2,
                 "local_features must be 2-D [num_local, feature_dim], got dim=",
                 local_features.dim());
@@ -112,6 +215,12 @@ torch::Tensor FeatureExchanger::feature_push_backward(const torch::Tensor &grad_
 {
     TORCH_CHECK(is_setup(),
                 "FeatureExchanger: not set up. Call prepare_setup()/complete_setup() first.");
+    if (replay_safe()) {
+        TORCH_CHECK(grad_output.dim() == 2 && grad_output.size(0) == num_local_ + total_recv_,
+                    "grad_output row mismatch: expected ", num_local_ + total_recv_, ", got ",
+                    grad_output.sizes());
+        return feature_push_backward_dev(grad_output);
+    }
     TORCH_CHECK(grad_output.dim() == 2,
                 "grad_output must be 2-D [num_local + total_recv, feature_dim], got dim=",
                 grad_output.dim());
@@ -181,6 +290,8 @@ void FeatureExchanger::setup_ipc(
     num_local_ = num_local;
     max_feature_dim_ = feature_dim;
     num_slots_ = 1;
+    world_size_ = world_size;
+    dev_meta_ready_ = false; // legacy single-slot setup: host-sync path
     send_local_indices_ = send_local_indices.to(x_buffer.device(), torch::kInt64).contiguous();
 
     ipc->setup(x_buffer, grad_recv_buffer,
