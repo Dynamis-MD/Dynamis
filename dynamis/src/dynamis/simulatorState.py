@@ -224,7 +224,7 @@ class SimState:
         self._state.local_partition_info = new_partition_info
         self._state.global_molecular_info = global_mol_info
         self._gather_layout = None
-        self.parition_info = new_partition_info
+        self.partition_info = new_partition_info
 
         self._state.local_molecular_info = self.setup_mass_and_forces(
             partition_info=new_partition_info, molecular_system=global_mol_info
