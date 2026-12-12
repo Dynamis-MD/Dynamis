@@ -193,12 +193,16 @@ class ORBModel(DynamisModel, nn.Module):
         # no_grad rather than inference_mode: the integrator keeps these forces as
         # prev_forces, and inference tensors reject later in-place use.
         grad_mode = torch.no_grad() if self.is_direct else contextlib.nullcontext()
+        # Every rank's local count adds up to it: no all_reduce of the counts needed.
+        n_global = distributed_state.global_molecular_info.atom_positions.shape[0]
         with grad_mode:
             backbone = self._backbone(distributed_state)
-            local_energy = self._local_energy(backbone)
             if self.is_direct:
-                local_forces = self._direct_forces(backbone)
+                local_energy, local_forces = self._direct_energy_forces(
+                    backbone, n_global
+                )
             else:
+                local_energy = self._local_energy(backbone, n_global)
                 local_forces = self._conservative_forces(local_energy, backbone)
         return local_energy.detach(), local_forces.detach()
 
@@ -242,9 +246,10 @@ class ORBModel(DynamisModel, nn.Module):
         lengths_c: torch.Tensor,
         n_local_atoms: int,
         zbl_energy_local: torch.Tensor,
-        zbl_forces_local: torch.Tensor,
+        zbl_forces_all: torch.Tensor,
     ) -> None:
-        """Accumulate exact ZBL energy (receiver-local) and forces (union -> local) for one edge chunk.
+        """Accumulate exact ZBL energy (receiver-local) and forces (union graph, onto
+        local and ghost rows; the caller keeps the local rows) for one edge chunk.
 
         Mirrors orb_models.forcefield.models.pair_repulsion.ZBLBasis.forward without
         materializing [N, 118] one-hot node tensors or [E, 3, 3] unused virial stress.
@@ -270,10 +275,12 @@ class ORBModel(DynamisModel, nn.Module):
         )
         v_edges = 0.5 * v_edges_raw * envelope
 
-        # Energy: receiver-local edges only (one copy of every pair job-wide).
+        # Energy: receiver-local edges only (one copy of every pair job-wide). Masked
+        # rather than filtered: boolean indexing syncs the host.
         rcv_local = rcv_c < n_local_atoms
-        if rcv_local.any():
-            zbl_energy_local.add_(v_edges[rcv_local].sum(dtype=torch.float64))
+        zbl_energy_local.add_(
+            torch.where(rcv_local, v_edges, 0.0).sum(dtype=torch.float64)
+        )
 
         # Forces: union graph -> accumulate onto local rows only.
         dphi_dr_over_a = torch.sum(-zbl.d * zbl.c * exp_term, dim=0)
@@ -282,15 +289,8 @@ class ORBModel(DynamisModel, nn.Module):
         dv_dr = 0.5 * (dv_dr_raw * envelope + v_edges_raw * denvelope_dr)
         force_vectors = (-dv_dr).unsqueeze(1) * r_hat
 
-        snd_local = snd_c < n_local_atoms
-        if snd_local.any():
-            zbl_forces_local.index_add_(
-                0, snd_c[snd_local], -force_vectors[snd_local]
-            )
-        if rcv_local.any():
-            zbl_forces_local.index_add_(
-                0, rcv_c[rcv_local], force_vectors[rcv_local]
-            )
+        zbl_forces_all.index_add_(0, snd_c, -force_vectors)
+        zbl_forces_all.index_add_(0, rcv_c, force_vectors)
 
     def _backbone_direct_chunked(
         self,
@@ -353,9 +353,9 @@ class ORBModel(DynamisModel, nn.Module):
         zbl_energy_local = torch.zeros(
             (), device=positions.device, dtype=torch.float64
         )
-        zbl_forces_local = (
+        zbl_forces_all = (
             torch.zeros(
-                (n_local_atoms, 3), device=positions.device, dtype=pos_dtype
+                (n_atoms_total, 3), device=positions.device, dtype=pos_dtype
             )
             if has_zbl
             else None
@@ -380,7 +380,7 @@ class ORBModel(DynamisModel, nn.Module):
                     lengths_c,
                     n_local_atoms,
                     zbl_energy_local,
-                    zbl_forces_local,
+                    zbl_forces_all,
                 )
 
             ang_c = gns.angular_transform(vec_c)
@@ -457,7 +457,7 @@ class ORBModel(DynamisModel, nn.Module):
             zbl_graph=None,
             world_size=world_size,
             zbl_energy=zbl_energy_local,
-            zbl_forces=zbl_forces_local,
+            zbl_forces=zbl_forces_all[:n_local_atoms] if has_zbl else None,
         )
 
     def _backbone(self, distributed_state: DynamisState) -> _Backbone:
@@ -511,10 +511,12 @@ class ORBModel(DynamisModel, nn.Module):
             mp_mask = (knn_edge_index[1] < n_local_atoms) | (
                 knn_edge_index[0] < n_local_atoms
             )
-            senders = knn_edge_index[1, mp_mask].contiguous()
-            receivers = knn_edge_index[0, mp_mask].contiguous()
-            mp_offsets = (-knn_cell_offsets[mp_mask]).contiguous()
-            del knn_edge_index, knn_cell_offsets, mp_mask
+            # One nonzero (one host sync) shared by the three gathers.
+            keep = mp_mask.nonzero().squeeze(1)
+            senders = knn_edge_index[1].index_select(0, keep)
+            receivers = knn_edge_index[0].index_select(0, keep)
+            mp_offsets = -knn_cell_offsets.index_select(0, keep)
+            del knn_edge_index, knn_cell_offsets, mp_mask, keep
             cell_2d = sim_config.cell.squeeze(0).to(positions.dtype)
             if self.use_fused_kernels is True or (
                 self.use_fused_kernels == "auto" and self.mixed_precision == "bf16"
@@ -718,34 +720,56 @@ class ORBModel(DynamisModel, nn.Module):
             world_size=world_size,
         )
 
-    def _local_energy(self, backbone: _Backbone) -> torch.Tensor:
+    def _direct_energy_forces(
+        self, backbone: _Backbone, n_global: int
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Direct family: the energy's embedding sum and the force head's mean share
+        one all_reduce."""
+        force_head = self.orbff.heads["forces"]
+        forces = force_head.normalizer.inverse(
+            force_head.mlp(backbone.nodes[: backbone.n_local])
+        )
+        emb_sum = backbone.nodes[: backbone.n_local].sum(dim=0, keepdim=True)
+        force_sum = forces.sum(dim=0) if force_head.remove_mean else None
+        if backbone.world_size > 1:
+            parts = [emb_sum.reshape(-1)]
+            if force_sum is not None:
+                parts.append(force_sum.to(emb_sum.dtype))
+            sums = torch.cat(parts)
+            dist.all_reduce(sums, op=dist.ReduceOp.SUM)
+            emb_sum = sums[: emb_sum.numel()].view_as(emb_sum)
+            if force_sum is not None:
+                force_sum = sums[emb_sum.numel() :].to(forces.dtype)
+        local_energy = self._local_energy(backbone, n_global, global_emb_sum=emb_sum)
+        return local_energy, self._direct_forces(backbone, forces, force_sum, n_global)
+
+    def _local_energy(
+        self,
+        backbone: _Backbone,
+        n_global: int,
+        global_emb_sum: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         # 1. EnergyHead: heads["energy"] works for both conservative and direct
         # regressors (DirectForcefieldRegressor has no energy_name attribute).
         energy_head = self.orbff.heads["energy"]
         world_size = backbone.world_size
 
-        local_emb_sum = backbone.nodes[: backbone.n_local].sum(
-            dim=0, keepdim=True
-        )  # [1, latent_dim]
-        local_count = torch.tensor(
-            [float(backbone.n_local)],
-            device=local_emb_sum.device,
-            dtype=local_emb_sum.dtype,
-        )
-        # dist_nn.all_reduce is an autograd function; under the direct path's
-        # no_grad its forward is a plain all_reduce.
-        if world_size > 1:
-            global_emb_sum = dist_nn.all_reduce(local_emb_sum, op=dist.ReduceOp.SUM)
-            global_count = dist_nn.all_reduce(local_count, op=dist.ReduceOp.SUM)
-        else:
-            global_emb_sum, global_count = local_emb_sum, local_count
+        if global_emb_sum is None:
+            global_emb_sum = backbone.nodes[: backbone.n_local].sum(
+                dim=0, keepdim=True
+            )  # [1, latent_dim]
+            # dist_nn.all_reduce is an autograd function (conservative forces).
+            if world_size > 1:
+                global_emb_sum = dist_nn.all_reduce(
+                    global_emb_sum, op=dist.ReduceOp.SUM
+                )
 
-        global_mean = global_emb_sum / global_count  # [1, latent_dim]
+        global_mean = global_emb_sum / float(n_global)  # [1, latent_dim]
         mlp_out = energy_head.mlp(global_mean).squeeze(-1)
 
         interaction_global = energy_head.normalizer.inverse(mlp_out)
         if getattr(energy_head, "atom_avg", False):
-            interaction_global = interaction_global * global_count
+            interaction_global = interaction_global * float(n_global)
         interaction_global = interaction_global.squeeze()
         # sum over ranks == interaction_global.
         interaction_contribution = interaction_global / world_size
@@ -760,11 +784,21 @@ class ORBModel(DynamisModel, nn.Module):
                     "energy"
                 ].squeeze()
 
-        # 3. Atom reference energy: lookup table over this rank's atoms only
-        reference_local = energy_head.reference(
-            backbone.local_atom_types,
-            torch.tensor([backbone.n_local], device=self.device),
-        ).squeeze()
+        # 3. Atom reference energy over this rank's atoms only. Same as
+        # energy_head.reference(types, n_node) (one-hot sum, then the linear layer),
+        # without its repeat_interleave over a device n_node, which syncs the host.
+        ref = energy_head.reference
+        type_counts = torch.zeros(
+            (1, ref.linear.in_features),
+            device=ref.linear.weight.device,
+            dtype=ref.linear.weight.dtype,
+        )
+        type_counts.index_add_(
+            1,
+            backbone.local_atom_types.reshape(-1).long(),
+            type_counts.new_ones((1, backbone.n_local)),
+        )
+        reference_local = ref.linear(type_counts).squeeze()
 
         # Sum in fp64, mirroring ORB's EnergyHead.absolute_energy.
         local_energy = (
@@ -797,21 +831,17 @@ class ORBModel(DynamisModel, nn.Module):
         )
         return -grad_local_positions
 
-    def _direct_forces(self, backbone: _Backbone) -> torch.Tensor:
-        force_head = self.orbff.heads["forces"]
-        forces = force_head.normalizer.inverse(
-            force_head.mlp(backbone.nodes[: backbone.n_local])
-        )
-
+    def _direct_forces(
+        self,
+        backbone: _Backbone,
+        forces: torch.Tensor,
+        global_force_sum: torch.Tensor | None,
+        n_global: int,
+    ) -> torch.Tensor:
         # ForceHead.remove_mean subtracts the mean over the WHOLE system.
         # Torque removal only fires for cell == 0, so it never applies under PBC.
-        if force_head.remove_mean:
-            force_stats = torch.cat(
-                [forces.sum(dim=0), forces.new_tensor([float(backbone.n_local)])]
-            )
-            if backbone.world_size > 1:
-                dist.all_reduce(force_stats, op=dist.ReduceOp.SUM)
-            forces = forces - force_stats[:3] / force_stats[3]
+        if global_force_sum is not None:
+            forces = forces - global_force_sum / float(n_global)
 
         # ZBL forces need the UNION graph: a local atom gets half its pair force
         # as sender of i->j and half as receiver of j->i (pair_repulsion.py:149-151).
