@@ -1,11 +1,14 @@
 // build_halo_maps.cpp — Shared halo map builder (CUDA).
 //
 // Per-rank: only edges whose target is one of this rank's atoms are built (radius graph at
-// cutoff + ghost buffer, targets = local atoms, sources = all atoms). The graph is symmetric,
-// so those edges give both directions: a remote source is a ghost we receive, and the local
-// target of that edge is an atom we send to the source's owner. Both CSR lists are grouped by
-// peer rank and sorted by global id within a peer, so sender and receiver agree without
-// exchanging plans.
+// cutoff + ghost buffer, targets = local atoms, sources = all atoms). Those edges give both
+// directions: a remote source is a ghost we receive, and the local target of that edge is an
+// atom we send to the source's owner. Both CSR lists are grouped by peer rank and sorted by
+// global id within a peer, so sender and receiver agree without exchanging plans.
+//
+// This needs the per-rank graphs to be exactly symmetric (edge j -> i on i's owner iff edge
+// i -> j on j's owner). is_neighbor in radius_graph_kernels.cu guarantees it for an untruncated
+// graph when every rank passes bitwise the same positions, cell and cutoff.
 
 #include "dynamis_state/dist_graph_ops.hpp"
 #include "dynamis_state/partitioner.hpp"

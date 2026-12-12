@@ -9,6 +9,7 @@
 #include <ATen/ATen.h>
 #include <ATen/cuda/CUDAContext.h>
 #include <c10/cuda/CUDAGuard.h>
+#include <algorithm>
 #include <cmath>
 #include <cstring>
 #include <tuple>
@@ -28,29 +29,75 @@ __device__ __forceinline__ float pair_dist_sq(float tx, float ty, float tz,
     return __fmaf_rn(dz, dz, __fmaf_rn(dy, dy, __fmul_rn(dx, dx)));
 }
 
-// Pair predicate shared by all kernels: within the cutoff, not the atom itself, and within
-// the per-target max_num_neighbors threshold (tau = +inf when no truncation applies).
-__device__ __forceinline__ bool is_neighbor(float d2, float radius_sq, float tau)
+// Cartesian shift cell^T @ n of the PBC image n (cell is row-major). Explicit round-to-nearest
+// ops: pbc_shift(-n) == -pbc_shift(n) exactly.
+__device__ __forceinline__ void pbc_shift(const float* cell, float nx, float ny, float nz,
+                                          float& sx, float& sy, float& sz)
 {
-    return d2 <= radius_sq && d2 > 1e-8f && d2 <= tau;
+    sx = __fadd_rn(__fadd_rn(__fmul_rn(nx, cell[0]), __fmul_rn(ny, cell[3])),
+                   __fmul_rn(nz, cell[6]));
+    sy = __fadd_rn(__fadd_rn(__fmul_rn(nx, cell[1]), __fmul_rn(ny, cell[4])),
+                   __fmul_rn(nz, cell[7]));
+    sz = __fadd_rn(__fadd_rn(__fmul_rn(nx, cell[2]), __fmul_rn(ny, cell[5])),
+                   __fmul_rn(nz, cell[8]));
+}
+
+// |(t - p) - shift(n)|^2 for target t and image n of source atom p. Swapping the roles
+// (target p, source t, image -n) negates every intermediate exactly, so both directions of a
+// pair get bitwise the same value (pair_dist_sq on the stored image fl(p + shift) does not).
+__device__ __forceinline__ float pair_dist_sq_sym(float tx, float ty, float tz,
+                                                  float px, float py, float pz,
+                                                  float sx, float sy, float sz)
+{
+    float dx = __fsub_rn(__fsub_rn(tx, px), sx);
+    float dy = __fsub_rn(__fsub_rn(ty, py), sy);
+    float dz = __fsub_rn(__fsub_rn(tz, pz), sz);
+    return __fmaf_rn(dz, dz, __fmaf_rn(dy, dy, __fmul_rn(dx, dx)));
+}
+
+// Cutoff test data. pair_dist_sq differs from pair_dist_sq_sym by less than the band
+// [band_lo_sq, band_hi_sq] around radius_sq: outside the band it decides alone, inside the
+// symmetric value does.
+struct CutoffTest {
+    float radius_sq;
+    float band_lo_sq, band_hi_sq;
+    const float*   pos;                // [N, 3] wrapped positions, atom-id order
+    const int64_t* source_orig_idx;    // [M]
+    const float*   source_cell_shift;  // [M, 3]
+    const float*   cell;               // [3, 3] row-major
+};
+
+// Pair predicate shared by all kernels (d2 = pair_dist_sq of target and source image s):
+// within the cutoff, not the atom itself, and within the per-target max_num_neighbors
+// threshold (tau = +inf when no truncation applies). The cutoff decision is bitwise the same
+// for (i, j, n) and (j, i, -n); build_halo_maps relies on that.
+__device__ __forceinline__ bool is_neighbor(const CutoffTest& cut, float tx, float ty, float tz,
+                                            int s, float d2, float tau)
+{
+    if (!(d2 <= cut.band_hi_sq && d2 > 1e-8f && d2 <= tau)) return false;
+    if (d2 <= cut.band_lo_sq) return true;
+    int64_t src = cut.source_orig_idx[s];
+    float sx, sy, sz;
+    pbc_shift(cut.cell, cut.source_cell_shift[s * 3 + 0], cut.source_cell_shift[s * 3 + 1],
+              cut.source_cell_shift[s * 3 + 2], sx, sy, sz);
+    return pair_dist_sq_sym(tx, ty, tz, cut.pos[src * 3 + 0], cut.pos[src * 3 + 1],
+                            cut.pos[src * 3 + 2], sx, sy, sz) <= cut.radius_sq;
 }
 
 // ===== Stage 0: cell geometry and source bounds on device (no host round trip) =====
 
-// Position of the PBC image (dx, dy, dz) of a wrapped atom. Shared by the bounds pass (A1)
-// and the image write (A2) so both see bitwise the same coordinates.
+// Position of the PBC image (dx, dy, dz) of a wrapped atom: fl(pos + pbc_shift). Shared by
+// the bounds pass (A1) and the image write (A2) so both see bitwise the same coordinates.
 __device__ __forceinline__ void pbc_image_pos(const float* __restrict__ cell,
                                               float px, float py, float pz,
                                               int dx, int dy, int dz,
                                               float& ox, float& oy, float& oz)
 {
-    // cell is row-major: new_pos = pos + cell^T @ [dx, dy, dz]
-    float shift_x = (float)dx * cell[0] + (float)dy * cell[3] + (float)dz * cell[6];
-    float shift_y = (float)dx * cell[1] + (float)dy * cell[4] + (float)dz * cell[7];
-    float shift_z = (float)dx * cell[2] + (float)dy * cell[5] + (float)dz * cell[8];
-    ox = px + shift_x;
-    oy = py + shift_y;
-    oz = pz + shift_z;
+    float shift_x, shift_y, shift_z;
+    pbc_shift(cell, (float)dx, (float)dy, (float)dz, shift_x, shift_y, shift_z);
+    ox = __fadd_rn(px, shift_x);
+    oy = __fadd_rn(py, shift_y);
+    oz = __fadd_rn(pz, shift_z);
 }
 
 // Order-preserving float <-> uint32 map, so min/max reduce with integer atomics exactly.
@@ -70,6 +117,10 @@ __device__ __forceinline__ float ordered_to_float(unsigned int u)
 //   [5, 8)  float grid_max (after finalize)      [8, 11) uint32 ordered min (A1 atomics)
 //   [11,14) uint32 ordered max (A1 atomics)
 static constexpr int SCRATCH_WORDS = 14;
+
+// Added to the fractional cutoff that selects which atoms get an image (far above float32
+// rounding), so the image exists for both atoms of every pair within the cutoff.
+static constexpr float IMAGE_FRAC_PAD = 1e-4f;
 
 // Cell geometry, one thread. Explicit round-to-nearest ops (no FMA contraction) keep the
 // results independent of how the compiler contracts. Also initialises the A1 reduction scratch.
@@ -109,7 +160,7 @@ __global__ void cell_geometry_kernel(
         if (pbc[d]) {
             float f = __fdiv_rn(radius, d_face[d]);
             rep[d] = (int)ceilf(f);
-            geom[9 + d] = f;
+            geom[9 + d] = __fadd_rn(f, IMAGE_FRAC_PAD);
         } else {
             rep[d] = 0;
             geom[9 + d] = 0.0f;
@@ -364,12 +415,11 @@ __global__ void count_neighbors_kernel(
     const int* __restrict__ target_cell_x,  // [N]
     const int* __restrict__ target_cell_y,  // [N]
     const int* __restrict__ target_cell_z,  // [N]
-    const int64_t* __restrict__ source_orig_idx, // [M]
     const int* __restrict__ cell_start,     // [num_cells]
     const int* __restrict__ cell_end,       // [num_cells]
     int grid_nx, int grid_ny, int grid_nz,
     int padding_size,
-    float radius_sq,
+    CutoffTest cut,
     int N,
     const float* __restrict__ thresholds,   // [N] per-target tau, or nullptr (no truncation)
     int* __restrict__ neighbor_counts       // [N]
@@ -406,7 +456,7 @@ __global__ void count_neighbors_kernel(
                     float dist_sq = pair_dist_sq(tx, ty, tz, source_pos[s * 3 + 0],
                                                  source_pos[s * 3 + 1], source_pos[s * 3 + 2]);
                     // Within radius (and tau), not self (same original atom at image (0,0,0))
-                    if (is_neighbor(dist_sq, radius_sq, tau)) {
+                    if (is_neighbor(cut, tx, ty, tz, s, dist_sq, tau)) {
                         count++;
                     }
                 }
@@ -491,7 +541,7 @@ write_neighbors_kernel(
     const int*     __restrict__ cell_end,
     int grid_nx, int grid_ny, int grid_nz,
     int padding_size,
-    float radius_sq,
+    CutoffTest cut,
     int N,
     const float*   __restrict__ thresholds,         // [N] per-target tau, or nullptr (no truncation)
     const int*     __restrict__ neighbor_counts,    // per-target edge count from B3/B3.5 (== produced)
@@ -558,7 +608,7 @@ write_neighbors_kernel(
                     if (s < ce) {
                         d2 = pair_dist_sq(tx, ty, tz, source_pos[s * 3 + 0],
                                           source_pos[s * 3 + 1], source_pos[s * 3 + 2]);
-                        is_nbr = is_neighbor(d2, radius_sq, tau);
+                        is_nbr = is_neighbor(cut, tx, ty, tz, s, d2, tau);
                     }
                     uint32_t mask = __ballot_sync(0xFFFFFFFFu, is_nbr);
                     if (is_nbr) {
@@ -649,7 +699,7 @@ __device__ __forceinline__ void warp_scan_candidates(
     const float* __restrict__ source_pos,
     const int* __restrict__ cell_start, const int* __restrict__ cell_end,
     int tcx, int tcy, int tcz, int grid_nx, int grid_ny, int grid_nz, int padding_size,
-    float tx, float ty, float tz, float radius_sq, int lane, F&& f)
+    float tx, float ty, float tz, const CutoffTest& cut, int lane, F&& f)
 {
     for (int dz = -padding_size; dz <= padding_size; dz++) {
         int nz = tcz + dz;
@@ -672,7 +722,7 @@ __device__ __forceinline__ void warp_scan_candidates(
                     if (s < ce) {
                         d2 = pair_dist_sq(tx, ty, tz, source_pos[s * 3 + 0],
                                           source_pos[s * 3 + 1], source_pos[s * 3 + 2]);
-                        is_nbr = is_neighbor(d2, radius_sq, INFINITY);
+                        is_nbr = is_neighbor(cut, tx, ty, tz, s, d2, INFINITY);
                     }
                     f(is_nbr, d2);
                 }
@@ -693,7 +743,7 @@ select_threshold_kernel(
     const int*   __restrict__ cell_end,
     int grid_nx, int grid_ny, int grid_nz,
     int padding_size,
-    float radius_sq,
+    CutoffTest cut,
     int N,
     int k,
     bool strict,
@@ -721,7 +771,7 @@ select_threshold_kernel(
     auto scan = [&](auto&& f) {
         warp_scan_candidates(source_pos, cell_start, cell_end, tcx, tcy, tcz,
                              grid_nx, grid_ny, grid_nz, padding_size,
-                             tx, ty, tz, radius_sq, lane, f);
+                             tx, ty, tz, cut, lane, f);
     };
 
     float v;              // (k+1)-th smallest d2 (deg > k, so it exists)
@@ -1097,6 +1147,7 @@ radius_graph_pbc_cuda_impl_ex(
         ? target_indices.value().index_select(0, sort_perm_in_subset)
         : sort_perm_in_subset;
     // Rebind pos_wrapped to the sorted target subset (subsequent code uses it as target array)
+    auto pos_wrapped_all = pos_wrapped;  // all atoms, atom-id order (cutoff test)
     pos_wrapped   = target_pos_subset.index_select(0, sort_perm_in_subset).contiguous();
     target_cell_x = target_cell_x.index_select(0, sort_perm_in_subset);
     target_cell_y = target_cell_y.index_select(0, sort_perm_in_subset);
@@ -1109,6 +1160,26 @@ radius_graph_pbc_cuda_impl_ex(
     // otherwise it is the full degree, which B3.5 then reduces when max_num_neighbors > 0.
     int padding_size = (int)std::floor(radius / grid_resolution) + 1;
     float radius_sq = radius * radius;
+
+    // Cutoff band (see is_neighbor). With |coordinate| <= A (grid bounds), pair_dist_sq and
+    // pair_dist_sq_sym differ by four roundings per component, < 2^-20 * A in distance; the
+    // relative 1e-6 covers the rounding of the squares.
+    double max_abs = 0.0;
+    for (int d = 0; d < 3; d++) {
+        max_abs = std::max({max_abs, std::fabs((double)grid_min_h[d]),
+                            std::fabs((double)grid_max_h[d])});
+    }
+    double band = max_abs * 0x1p-20;
+    double r_lo = ((double)radius - band) * (1.0 - 1e-6);
+    double r_hi = ((double)radius + band) * (1.0 + 1e-6);
+    CutoffTest cut;
+    cut.radius_sq = radius_sq;
+    cut.band_lo_sq = r_lo > 0.0 ? (float)(r_lo * r_lo) : -1.0f;
+    cut.band_hi_sq = (float)(r_hi * r_hi);
+    cut.pos = pos_wrapped_all.data_ptr<float>();
+    cut.source_orig_idx = sorted_source_orig_idx.data_ptr<int64_t>();
+    cut.source_cell_shift = sorted_source_cell_shift.data_ptr<float>();
+    cut.cell = cell.data_ptr<float>();
 
     // Per-target tau in sorted-target order (undefined = no truncation).
     at::Tensor thresholds_sorted;
@@ -1125,11 +1196,10 @@ radius_graph_pbc_cuda_impl_ex(
             target_cell_x.data_ptr<int>(),
             target_cell_y.data_ptr<int>(),
             target_cell_z.data_ptr<int>(),
-            sorted_source_orig_idx.data_ptr<int64_t>(),  // unused in kernel but part of signature
             cell_start_t.data_ptr<int>(),
             cell_end_t.data_ptr<int>(),
             grid_nx, grid_ny, grid_nz,
-            padding_size, radius_sq, N_target,
+            padding_size, cut, N_target,
             thresholds_sorted.defined() ? thresholds_sorted.data_ptr<float>() : nullptr,
             neighbor_counts.data_ptr<int>()
         );
@@ -1152,7 +1222,7 @@ radius_graph_pbc_cuda_impl_ex(
                 cell_start_t.data_ptr<int>(),
                 cell_end_t.data_ptr<int>(),
                 grid_nx, grid_ny, grid_nz,
-                padding_size, radius_sq, N_target,
+                padding_size, cut, N_target,
                 k, enforce_max_strictly,
                 neighbor_counts.data_ptr<int>(),
                 thresholds_sorted.data_ptr<float>()
@@ -1257,7 +1327,7 @@ radius_graph_pbc_cuda_impl_ex(
             cell_start_t.data_ptr<int>(),
             cell_end_t.data_ptr<int>(),
             grid_nx, grid_ny, grid_nz,
-            padding_size, radius_sq, N_target,
+            padding_size, cut, N_target,
             thresholds_sorted.defined() ? thresholds_sorted.data_ptr<float>() : nullptr,
             neighbor_counts.data_ptr<int>(),
             neighbor_offsets.data_ptr<int64_t>(),
@@ -1281,7 +1351,7 @@ radius_graph_pbc_cuda_impl_ex(
             cell_start_t.data_ptr<int>(),
             cell_end_t.data_ptr<int>(),
             grid_nx, grid_ny, grid_nz,
-            padding_size, radius_sq, N_target,
+            padding_size, cut, N_target,
             thresholds_sorted.defined() ? thresholds_sorted.data_ptr<float>() : nullptr,
             neighbor_counts.data_ptr<int>(),
             neighbor_offsets.data_ptr<int64_t>(),
