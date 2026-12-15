@@ -628,6 +628,51 @@ def test_writer_reader_round_trip():
     assert torch.equal(result.atom_vertex_numbers, source.atom_vertex_numbers)
 
 
+def test_multi_rank_interleaved_ids_read_back_in_id_order():
+    """Ranks owning non-contiguous global IDs (as after a spatial partition)
+    write rows in rank order; reading back must pair each atom's type with its
+    own position and velocity."""
+    source, cell, pbc = TrajectoryReader.read("tests/xyz.xyz")
+    source.atom_positions = torch.arange(18, dtype=torch.float32).reshape(6, 3)
+    source.atom_velocities = -source.atom_positions
+    owned = [torch.tensor([1, 3, 4]), torch.tensor([0, 2, 5])]
+
+    writers = [
+        TrajectoryWriter(
+            rank,
+            b"1234",
+            "author",
+            "./",
+            "io_interleaved.dynamis",
+            source,
+            cell,
+            pbc,
+            1.0,
+            1,
+        )
+        for rank in range(2)
+    ]
+    for rank, writer in enumerate(writers):
+        ids = owned[rank]
+        local = MolecularInfo()
+        local.num_atoms = len(ids)
+        local.atom_vertex_numbers = ids.to(torch.int64)
+        local.atom_types = source.atom_types[ids]
+        local.atom_positions = source.atom_positions[ids]
+        local.atom_velocities = source.atom_velocities[ids]
+        writer.update_atom_counts(torch.tensor([3, 3], dtype=torch.uint32))
+        writer.submit(0, local)
+    for writer in writers:
+        writer.flush()
+
+    result, _, _ = TrajectoryReader.read("./io_interleaved.dynamis")
+
+    assert torch.equal(result.atom_vertex_numbers, torch.arange(6, dtype=torch.int64))
+    assert torch.equal(result.atom_types, source.atom_types)
+    assert torch.equal(result.atom_positions, source.atom_positions)
+    assert torch.equal(result.atom_velocities, source.atom_velocities)
+
+
 def test_writer_reader_round_trip_with_opts():
     """opts=["positions"] should drop indices/velocities from the write; reader
     should synthesize sequential indices and zero-filled velocities."""
