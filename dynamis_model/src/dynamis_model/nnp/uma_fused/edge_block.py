@@ -21,7 +21,13 @@ Capacity mode: the neighbour list is packed on the GPU (gpu_pack.GPUTopology) in
 buffers of fixed capacity (tiles, nodes, edges), rebuilt in place without host sync whenever the list changes;
 padding tiles have Dinv = 0 and contribute nothing. Kernel shapes and buffer addresses depend on the capacity only ->
 one compile and one graph capture per capacity; E > E_cap or N > N_cap re-allocates (new generation).
+
+A target with more than 128 edges spans several tiles: the packer cuts its edges into chunks of 128; K2 writes the
+partial sum of every continuation chunk to a virtual row behind the node rows of its output (E_cap // 128 rows, enough
+for every list that fits the edge capacity) and gpu_pack.virt_reduce adds them to the target's row in chunk order.
+The backward works per edge / per node (S1 gathers by target, S3 walks a CSR) and does not see the chunks.
 """
+import logging
 import os
 import weakref
 
@@ -31,6 +37,8 @@ import triton.language as tl
 
 from dynamis_model.nnp.uma_fused.common import ilv_alloc
 from dynamis_model.nnp.uma_fused.reference import EdgeBlockWeights
+
+log = logging.getLogger(__name__)
 
 # ------------------------------------------------------------------------------------------------ module state
 # neighbour-list generation declared by the caller (dynamis_fused.new_topology); None = detect by tensor identity
@@ -106,7 +114,7 @@ class FusedEdgeBlock:
 
 # ------------------------------------------------------------------------------------------------ capacity topology
 def _cap_topology(dev, edge_index, N, n_headroom=None):
-    from dynamis_model.nnp.uma_fused.gpu_pack import GPUTopology, pack_node_tiles_gpu
+    from dynamis_model.nnp.uma_fused.gpu_pack import GPUTopology, check_counts, pack_node_tiles_gpu, where
     E = edge_index.shape[1]
     cs = _CAP.get(dev)
     if cs is None or E > cs["E_cap"] or N > cs["N_cap"]:
@@ -114,13 +122,21 @@ def _cap_topology(dev, edge_index, N, n_headroom=None):
         if n_headroom is None:
             n_headroom = cs["n_headroom"] if cs is not None else CAP_N_HEADROOM
         N_cap = int(N * n_headroom) + 1
-        # (re)allocation only: pack once at a safe capacity (<= one tile per segment) and read the tile count
-        # (the only host sync of the capacity path); tile capacity = measured tiles * headroom
-        T = int(pack_node_tiles_gpu(edge_index[1], N + 1, seg_cap=N)[3][0])
-        tile_cap = int(T * CAP_HEADROOM) + 1
+        # (re)allocation only: pack once at a safe capacity (<= one tile per segment; a target with more than 128
+        # edges is several segments) and read the tile count (the only host sync of the capacity path);
+        # tile capacity = measured tiles * headroom
+        safe = N + E // 128 + 1
+        c = check_counts(pack_node_tiles_gpu(edge_index[1], safe, seg_cap=N)[3].tolist(), safe, N)
+        tile_cap = int(c[0] * CAP_HEADROOM) + 1
+        # virtual output rows for the continuation chunks of targets with more than 128 edges: E_cap // 128 covers
+        # every list within the edge capacity, so a degree that grows during MD needs no re-allocation
+        virt_cap = E_cap // 128
+        if c[6]:
+            log.info("fused edge op, %s: %d target(s) have more than 128 edges (largest degree %d): they are split "
+                     "over several tiles (%d of %d virtual rows in use)", where(), c[6], c[4], c[5], virt_cap)
         cs = dict(E_cap=E_cap, N_cap=N_cap, n_headroom=n_headroom, gen=(cs["gen"] + 1 if cs else 0),
-                  topo=GPUTopology(tile_cap, N_cap, dev), ei=None, ver=None, ep=None, pending=None, upd=0,
-                  geo=None)
+                  topo=GPUTopology(tile_cap, N_cap, dev, virt_cap=virt_cap), virt_cap=virt_cap, ei=None, ver=None,
+                  ep=None, pending=None, upd=0, geo=None)
         _CAP[dev] = cs
     ep = _TOPO_EPOCH[0]
     same = (cs["ei"] is edge_index and cs["ver"] == edge_index._version) or (ep is not None and cs["ep"] == ep)
@@ -134,7 +150,7 @@ def _cap_topology(dev, edge_index, N, n_headroom=None):
         if not capturing:
             # lazy capacity check: counts copied to pinned memory now, verified at the next rebuild (no sync here).
             # Inside an outer capture (torch.compile reduce-overhead / GraphedPredict) no check / pinned copy.
-            hc = torch.empty(4, dtype=torch.int32, pin_memory=True)
+            hc = torch.empty(cs["topo"].d["counts"].numel(), dtype=torch.int32, pin_memory=True)
             hc.copy_(cs["topo"].d["counts"], non_blocking=True)
             ev = torch.cuda.Event()
             ev.record()
@@ -145,15 +161,13 @@ def _cap_topology(dev, edge_index, N, n_headroom=None):
 def _cap_check(cs):
     if cs.get("pending") is None:
         return
+    from dynamis_model.nnp.uma_fused.gpu_pack import check_counts
     hc, ev = cs["pending"]
     ev.synchronize()
     cs["pending"] = None
-    if hc[3]:
-        raise ValueError("a target degree exceeds the tile size 128" if hc[3] == 1 else
-                         "edges not grouped by target / more target segments than the node capacity")
-    if hc[2]:
-        raise OverflowError(f"tile capacity {cs['topo'].tile_cap} exceeded ({int(hc[0])} tiles): results of the "
-                            "previous neighbour list are invalid; raise DYNAMIS_UMA_CAP_HEADROOM")
+    # ValueError (edges not grouped by target) / OverflowError (tile capacity): the message names the rank, the
+    # largest target degree and the limit. A degree above 128 is no error (the target spans several tiles).
+    check_counts(hc.tolist(), cs["topo"].tile_cap, cs["topo"].node_cap)
 
 
 def _cap_geo(cs, wigner, wigner_inv_env):
@@ -240,6 +254,7 @@ def _capture(gs, fn):
 # ------------------------------------------------------------------------------------------------ forward
 def _fwd_body(blk, gs):
     """K0r -> K1 -> K2 on the static buffers of gs (captured into the block's forward graph)"""
+    from dynamis_model.nnp.uma_fused.gpu_pack import virt_reduce
     from dynamis_model.nnp.uma_fused.k0r_cute import k0r_cute
     from dynamis_model.nnp.uma_fused.k2_cute import k2_cute
     g = gs["g"]
@@ -253,10 +268,16 @@ def _fwd_body(blk, gs):
     sg = ilv_alloc(Ep, 2 * blk.H, torch.float16, blk.device)
     blk.k1(A, sz, sg, cnt)
     del A
-    out = torch.zeros(gs["x32"].shape[0], 9, blk.C, device=blk.device)
+    # node rows (zero: rows of nodes without edges stay 0) + the virtual rows of the continuation chunks of targets
+    # with more than 128 edges (uninitialised: only rows K2 wrote in this call are read)
+    n_rows, n_virt = gs["x32"].shape[0], gs["virt_cap"]
+    out = torch.empty(n_rows + n_virt, 9, blk.C, device=blk.device)
+    out[:n_rows].zero_()
     wt = blk.weights
     k2_cute(wt["v1"], wt["v2"], wt["v0"], wt["b0"], wt["c0"], g["dinv"], g["slot"], g["tile_nodes"], out, cnt, sz, sg,
             blk.num_ctas)
+    if n_virt:
+        virt_reduce(out, g["virt"], cnt, n_rows)
     return out, sz, sg
 
 
@@ -269,7 +290,7 @@ def _fwd(blk, x, edge_index, wigner, wigner_inv_env, h):
     gs = blk._gs
     if gs is None or gs["key"] != ("cap", cs["gen"]):
         Ep = topo["slot"].numel()
-        gs = dict(key=("cap", cs["gen"]), topo=topo,
+        gs = dict(key=("cap", cs["gen"]), topo=topo, virt_cap=cs["virt_cap"],
                   x32=torch.zeros(cs["N_cap"], *x.shape[1:], device=dev, dtype=torch.float32),
                   d=geo["d"], dinv=geo["dinv"],      # shared by all blocks (fixed addresses per capacity)
                   r=torch.empty(Ep, 1536, device=dev, dtype=torch.float16),

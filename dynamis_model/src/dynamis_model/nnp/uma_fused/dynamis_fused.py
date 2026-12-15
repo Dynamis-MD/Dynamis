@@ -364,7 +364,7 @@ class SkinNeighborList:
         sp, sei, soff = gp.inputs["pos"], gp.inputs["edge_index"], gp.inputs["cell_offsets"]
         scell = cell.detach().clone()
         hf = torch.zeros(3, dtype=torch.float64, pin_memory=True)
-        hc = torch.zeros(4, dtype=torch.int32, pin_memory=True)
+        hc = torch.zeros(topo.d["counts"].numel(), dtype=torch.int32, pin_memory=True)
 
         def body():
             f, keep, off = self._measure_dev(sp, scell)
