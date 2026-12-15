@@ -177,3 +177,51 @@ def test_in_place_modification():
 
     assert id(pos) == pos_id
     assert id(vel) == vel_id
+
+
+# ---------------------------------------------------------------------------
+# Noise seeding — Langevin.seed() gives each rank its own reproducible stream
+# ---------------------------------------------------------------------------
+
+
+def _velocities_after_one_step(seed):
+    """One Langevin.step from rest with zero forces: the velocities are pure noise."""
+    from types import SimpleNamespace
+
+    from dynamis_integrator import Langevin
+
+    n = 64
+    local = SimpleNamespace(
+        atom_positions=torch.zeros(n, 3, device="cuda"),
+        atom_velocities=torch.zeros(n, 3, device="cuda"),
+        atom_types=torch.ones(n, dtype=torch.int64, device="cuda"),
+    )
+    state = SimpleNamespace(local_molecular_info=local)
+
+    def model(_):
+        return torch.zeros((), device="cuda"), torch.zeros(n, 3, device="cuda")
+
+    integrator = Langevin(dt=0.5, gamma=0.1, kT=1.0)
+    if seed is not None:
+        integrator.seed(seed, torch.device("cuda"))
+    integrator.step(state, model)
+    return local.atom_velocities.clone()
+
+
+def test_same_seed_same_noise():
+    assert torch.equal(_velocities_after_one_step(7), _velocities_after_one_step(7))
+
+
+def test_different_seeds_different_noise():
+    """Ranks get different seeds; their atoms must not share kicks."""
+    assert not torch.equal(_velocities_after_one_step(7), _velocities_after_one_step(8))
+
+
+def test_seeded_noise_ignores_global_generator():
+    """Other code drawing from the default generator must not shift the noise."""
+    torch.cuda.manual_seed(0)
+    a = _velocities_after_one_step(7)
+    torch.cuda.manual_seed(0)
+    torch.randn(1000, device="cuda")
+    b = _velocities_after_one_step(7)
+    assert torch.equal(a, b)
