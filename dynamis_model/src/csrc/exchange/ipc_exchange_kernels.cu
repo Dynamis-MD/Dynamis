@@ -4,7 +4,7 @@
 // Each thread handles one (atom, feature_element) pair. A binary search over
 // send_offsets determines the target peer rank.
 
-#include "dynamis_model/exchanger.hpp"
+#include "ipc_dev_meta.hpp"
 #include <cuda_runtime.h>
 #include <cstdint>
 #include <algorithm>
@@ -230,13 +230,11 @@ static int row_kernel_blocks(int64_t rows)
 }
 
 // ---------------------------------------------------------------------------
-// Device-sync push path (FeatureExchanger::feature_push_*_dev, DevPushMeta).
+// Device-sync push path (IPCExchanger::exchange_forward/backward, DevPushMeta).
 // Per push: push kernel (slot = (g + 1) & 1 with g = own counter word) -> sync kernel (g += 1,
-// publish with a system-scope release store, then spin on every peer's word >= g with acquire
-// loads; drift-watchdog OR) -> gather (forward: ghost rows of slot g & 1 into the output) /
-// index_add (backward). The same protocol and memory layout as the host path (record_push_complete
-// / wait_for_pushes), but nothing host-side is baked into a captured graph: the generation, the
-// halo maps and sizes are read on device at every replay.
+// publish with a system-scope release store, then spin on neighbors [sync_watchdog=false] or all
+// ranks + watchdog OR [sync_watchdog=true]) -> gather (forward: ghost rows of slot g & 1 into the
+// output) / deterministic CSR reduce (backward).
 // ---------------------------------------------------------------------------
 __device__ __forceinline__ uint32_t ld_acquire_sys(const uint32_t *p)
 {
@@ -297,24 +295,42 @@ __global__ void dev_push_bwd_kernel(const float *__restrict__ grad,
     __threadfence_system();
 }
 
-// One block. Thread 0 publishes generation g = own + 1 (after the drift flag), then thread r waits
-// for rank r.
-__global__ void dev_sync_kernel(const DevPushMeta *__restrict__ m)
+// One block. Thread 0 publishes generation g = own + 1 (and independent watchdog sequence w = c[3] + 1
+// plus ping-pong wd_local into c[1 + (w & 1)] when sync_watchdog=true), then threads wait on
+// neighbor_words (sync_watchdog=false) or all W peer_words + OR into wd_global (sync_watchdog=true).
+__global__ void dev_sync_kernel(const DevPushMeta *__restrict__ m, bool sync_watchdog)
 {
-    __shared__ uint32_t g_s, acc_s;
+    __shared__ uint32_t g_s, w_s, acc_s;
     uint32_t *c = m->my_counter;
     if (threadIdx.x == 0) {
         const uint32_t g = ld_vol(c) + 1u;
-        if (m->wd_local)
-            c[1 + (g & 1u)] =
-                    static_cast<uint32_t>(*reinterpret_cast<const volatile int32_t *>(m->wd_local));
-        __threadfence_system();
-        st_release_sys(c, g);
-        g_s = g;
-        acc_s = 0;
+        if (sync_watchdog) {
+            const uint32_t w = ld_vol(c + 3) + 1u;
+            if (m->wd_local)
+                c[1 + (w & 1u)] = static_cast<uint32_t>(
+                        *reinterpret_cast<const volatile int32_t *>(m->wd_local));
+            c[3] = w;
+            __threadfence_system();
+            st_release_sys(c, g);
+            g_s = g;
+            w_s = w;
+            acc_s = 0;
+        } else {
+            st_release_sys(c, g);
+            g_s = g;
+        }
     }
     __syncthreads();
     const uint32_t g = g_s;
+    if (!sync_watchdog) {
+        const int64_t N = m->num_neighbors;
+        for (int64_t i = threadIdx.x; i < N; i += blockDim.x) {
+            const uint32_t *w = reinterpret_cast<const uint32_t *>(m->neighbor_words[i]);
+            while (static_cast<int32_t>(ld_acquire_sys(w) - g) < 0)
+                __nanosleep(32);
+        }
+        return;
+    }
     const int64_t W = m->world_size, me = m->rank;
     for (int64_t r = threadIdx.x; r < W; r += blockDim.x) {
         if (r == me)
@@ -328,11 +344,12 @@ __global__ void dev_sync_kernel(const DevPushMeta *__restrict__ m)
     }
     __syncthreads();
     if (m->wd_global) {
+        const uint32_t w_slot = 1u + (w_s & 1u);
         uint32_t acc = 0;
         for (int64_t r = threadIdx.x; r < W; r += blockDim.x) {
             const int64_t base = m->peer_words[r];
             if (base != 0)
-                acc |= ld_vol(reinterpret_cast<const uint32_t *>(base) + 1 + (g & 1u));
+                acc |= ld_vol(reinterpret_cast<const uint32_t *>(base) + w_slot);
         }
         if (acc)
             atomicOr(&acc_s, acc);
@@ -362,32 +379,49 @@ __global__ void dev_gather_ghosts_kernel(float *__restrict__ out, const float *_
     }
 }
 
-// grad_in[send_idx[i]] += received grad row i (slot g & 1), atomics (an atom may be sent to several
-// peers)
-__global__ void dev_index_add_kernel(float *__restrict__ gin, const DevPushMeta *__restrict__ m,
-                                     int64_t F)
+// Deterministic owner-side CSR backward reduction: one warp per unique boundary atom u,
+// accumulating sorted source rows bwd_src_rows[beg..end) into gin[atom] with zero atomics.
+__global__ void dev_bwd_reduce_kernel(float *__restrict__ gin, const DevPushMeta *__restrict__ m,
+                                      int64_t F)
 {
-    const int64_t total = m->total_send;
+    const int64_t num_unique = m->num_bwd_unique;
+    if (num_unique == 0)
+        return;
     const float *base =
             m->g_buf + static_cast<int64_t>(ld_vol(m->my_counter) & 1u) * m->g_slot_stride;
     const int lane = threadIdx.x & 31;
     const int64_t nwarps = (static_cast<int64_t>(gridDim.x) * blockDim.x) >> 5;
-    for (int64_t i = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5; i < total;
-         i += nwarps) {
-        const float *src = base + i * F;
-        float *dst = gin + m->send_idx[i] * F;
-#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ >= 900
+    for (int64_t u = (static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x) >> 5;
+         u < num_unique; u += nwarps) {
+        const int64_t atom = m->bwd_unique_atoms[u];
+        const int64_t beg = m->bwd_atom_offsets[u];
+        const int64_t end = m->bwd_atom_offsets[u + 1];
+        float *dst = gin + atom * F;
         if ((F & 3) == 0 &&
-            ((reinterpret_cast<uintptr_t>(src) | reinterpret_cast<uintptr_t>(dst)) & 15) == 0) {
-            const float4 *s4 = reinterpret_cast<const float4 *>(src);
+            ((reinterpret_cast<uintptr_t>(base) | reinterpret_cast<uintptr_t>(dst)) & 15) == 0) {
             float4 *d4 = reinterpret_cast<float4 *>(dst);
-            for (int64_t j = lane; j < (F >> 2); j += 32)
-                atomicAdd(d4 + j, __ldcg(s4 + j));
-            continue;
+            const int64_t n4 = F >> 2;
+            for (int64_t j = lane; j < n4; j += 32) {
+                float4 acc = d4[j];
+                for (int64_t k = beg; k < end; ++k) {
+                    const float4 v = __ldcg(
+                            reinterpret_cast<const float4 *>(base + m->bwd_src_rows[k] * F) + j);
+                    acc.x += v.x;
+                    acc.y += v.y;
+                    acc.z += v.z;
+                    acc.w += v.w;
+                }
+                d4[j] = acc;
+            }
+        } else {
+            for (int64_t j = lane; j < F; j += 32) {
+                float acc = dst[j];
+                for (int64_t k = beg; k < end; ++k) {
+                    acc += __ldcg(base + m->bwd_src_rows[k] * F + j);
+                }
+                dst[j] = acc;
+            }
         }
-#endif
-        for (int64_t j = lane; j < F; j += 32)
-            atomicAdd(dst + j, __ldcg(src + j));
     }
 }
 
@@ -403,11 +437,12 @@ void launch_dev_push(bool forward, const float *src, const DevPushMeta *m, int64
     TORCH_CHECK(err == cudaSuccess, "dev_push kernel launch failed: ", cudaGetErrorString(err));
 }
 
-void launch_dev_sync(const DevPushMeta *m, int64_t world_size, cudaStream_t stream)
+void launch_dev_sync(const DevPushMeta *m, int64_t world_size, bool sync_watchdog,
+                     cudaStream_t stream)
 {
     const int threads = static_cast<int>(
             std::min<int64_t>(1024, std::max<int64_t>(32, (world_size + 31) / 32 * 32)));
-    dev_sync_kernel<<<1, threads, 0, stream>>>(m);
+    dev_sync_kernel<<<1, threads, 0, stream>>>(m, sync_watchdog);
     auto err = cudaGetLastError();
     TORCH_CHECK(err == cudaSuccess, "dev_sync_kernel launch failed: ", cudaGetErrorString(err));
 }
@@ -424,14 +459,14 @@ void launch_dev_gather_ghosts(float *out, const float *row0, const DevPushMeta *
                 "dev_gather_ghosts_kernel launch failed: ", cudaGetErrorString(err));
 }
 
-void launch_dev_index_add(float *gin, const DevPushMeta *m, int64_t F, int64_t rows_cap,
-                          cudaStream_t stream)
+void launch_dev_bwd_reduce(float *gin, const DevPushMeta *m, int64_t F, int64_t rows_cap,
+                           cudaStream_t stream)
 {
-    dev_index_add_kernel<<<row_kernel_blocks(std::max<int64_t>(rows_cap, 1)), 256, 0, stream>>>(
+    dev_bwd_reduce_kernel<<<row_kernel_blocks(std::max<int64_t>(rows_cap, 1)), 256, 0, stream>>>(
             gin, m, F);
     auto err = cudaGetLastError();
     TORCH_CHECK(err == cudaSuccess,
-                "dev_index_add_kernel launch failed: ", cudaGetErrorString(err));
+                "dev_bwd_reduce_kernel launch failed: ", cudaGetErrorString(err));
 }
 
 // Gather-to-staging kernel: gather from scattered send_local_indices into
