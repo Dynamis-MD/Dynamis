@@ -1,6 +1,7 @@
 // ipc_exchanger.cpp — CUDA IPC and Fabric handle management and push target construction.
 
-#include "dynamis_model/exchanger.hpp"
+#include "ipc_dev_meta.hpp"
+#include <c10/cuda/CUDAStream.h>
 #include <cuda_runtime.h>
 #include <cuda.h>
 #include <stdexcept>
@@ -10,6 +11,7 @@
 #include <mutex>
 #include <unordered_map>
 #include <algorithm>
+#include <utility>
 
 namespace dynamis_model {
 
@@ -68,6 +70,29 @@ double resolve_default_buffer_growth_factor()
                 "': must be a finite number >= 1.0");
     return val;
 }
+
+struct CudaDeviceGuard {
+    int prev_device = 0;
+    bool switched = false;
+
+    explicit CudaDeviceGuard(int target_device)
+    {
+        auto err = cudaGetDevice(&prev_device);
+        TORCH_CHECK(err == cudaSuccess, "cudaGetDevice failed: ", cudaGetErrorString(err));
+        if (prev_device != target_device) {
+            err = cudaSetDevice(target_device);
+            TORCH_CHECK(err == cudaSuccess, "cudaSetDevice failed: ", cudaGetErrorString(err));
+            switched = true;
+        }
+    }
+
+    ~CudaDeviceGuard()
+    {
+        if (switched) {
+            cudaSetDevice(prev_device);
+        }
+    }
+};
 
 } // namespace
 
@@ -313,6 +338,10 @@ IPCExchanger::~IPCExchanger()
 {
     if (is_setup_ || sync_setup_)
         teardown();
+    if (dev_meta_) {
+        cudaFree(dev_meta_);
+        dev_meta_ = nullptr;
+    }
 }
 
 void IPCExchanger::set_buffer_growth_factor(double factor)
@@ -372,15 +401,18 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
             device_id_ == static_cast<int>(device_index) && num_slots_ == 2 &&
             x_buffer.defined() && grad_recv_buffer.defined();
 
+    dev_meta_ready_ = false;
+
     if (!can_reuse && (is_setup_ || sync_setup_)) {
         teardown();
     }
 
-    int prev_device = 0;
-    auto err = cudaGetDevice(&prev_device);
-    TORCH_CHECK(err == cudaSuccess, "cudaGetDevice failed: ", cudaGetErrorString(err));
-    err = cudaSetDevice(static_cast<int>(device_index));
-    TORCH_CHECK(err == cudaSuccess, "cudaSetDevice failed: ", cudaGetErrorString(err));
+    // Sync device-side generation counter back to host before checking counter_reset_threshold_.
+    if (can_reuse && sync_setup_ && local_counter_ != nullptr) {
+        sync_device_counter_to_host();
+    }
+
+    CudaDeviceGuard dev_guard(static_cast<int>(device_index));
 
     int64_t num_local = partition_info.partition_indices.numel();
     auto cpu_send_offsets = partition_info.send_offsets.to(torch::kCPU, torch::kInt64).contiguous();
@@ -390,8 +422,21 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     TORCH_CHECK(cpu_recv_offsets.numel() == world_size + 1,
                 "recv_offsets must have world_size + 1 elements");
 
-    int64_t total_send = cpu_send_offsets.data_ptr<int64_t>()[world_size];
-    int64_t total_recv = cpu_recv_offsets.data_ptr<int64_t>()[world_size];
+    const int64_t *so_ptr = cpu_send_offsets.data_ptr<int64_t>();
+    const int64_t *ro_ptr = cpu_recv_offsets.data_ptr<int64_t>();
+    TORCH_CHECK(so_ptr[0] == 0, "send_offsets[0] must be 0, got ", so_ptr[0]);
+    TORCH_CHECK(ro_ptr[0] == 0, "recv_offsets[0] must be 0, got ", ro_ptr[0]);
+    for (int64_t r = 0; r < world_size; ++r) {
+        TORCH_CHECK(so_ptr[r + 1] >= so_ptr[r], "send_offsets must be non-decreasing at rank ", r);
+        TORCH_CHECK(ro_ptr[r + 1] >= ro_ptr[r], "recv_offsets must be non-decreasing at rank ", r);
+    }
+
+    int64_t total_send = so_ptr[world_size];
+    int64_t total_recv = ro_ptr[world_size];
+    TORCH_CHECK(total_send >= 0 && total_recv >= 0, "total_send and total_recv must be non-negative");
+    TORCH_CHECK(partition_info.send_local_indices.numel() >= total_send,
+                "send_local_indices numel (", partition_info.send_local_indices.numel(),
+                ") < total_send (", total_send, ")");
 
     const int64_t effective_max_dim =
             can_reuse ? std::max(max_feature_dim, max_feature_dim_) : max_feature_dim;
@@ -497,15 +542,61 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
         flags |= kReallocGrad;
     }
 
+    // Record base pointers & slot strides AFTER realloc_x / realloc_grad complete.
+    x_buf_ptr_ = x_buffer.data_ptr<float>();
+    x_slot_stride_ = (x_buffer.size(0) / num_slots_) * x_buffer.size(1);
+    g_buf_ptr_ = grad_recv_buffer.data_ptr<float>();
+    g_slot_stride_ = (grad_recv_buffer.size(0) / num_slots_) * grad_recv_buffer.size(1);
+
+    // Build deterministic CSR inverse map of send_local_indices_ for atomic-free backward reduce.
+    if (total_send_ == 0) {
+        num_bwd_unique_ = 0;
+        bwd_unique_atoms_.reset();
+        bwd_atom_offsets_.reset();
+        bwd_src_rows_.reset();
+    } else {
+        auto cpu_send_idx =
+                partition_info.send_local_indices.to(torch::kCPU, torch::kInt64).contiguous();
+        const int64_t *send_ptr = cpu_send_idx.data_ptr<int64_t>();
+        std::vector<std::pair<int64_t, int64_t>> pairs;
+        pairs.reserve(static_cast<size_t>(total_send_));
+        for (int64_t row = 0; row < total_send_; ++row) {
+            const int64_t atom = send_ptr[row];
+            TORCH_CHECK(atom >= 0 && atom < num_local_,
+                        "send_local_indices[", row, "] = ", atom,
+                        " out of bounds [0, ", num_local_, ")");
+            pairs.emplace_back(atom, row);
+        }
+        std::sort(pairs.begin(), pairs.end());
+
+        std::vector<int64_t> unique_atoms;
+        std::vector<int64_t> atom_offsets;
+        std::vector<int64_t> src_rows;
+        unique_atoms.reserve(pairs.size());
+        atom_offsets.reserve(pairs.size() + 1);
+        src_rows.reserve(pairs.size());
+
+        for (size_t i = 0; i < pairs.size(); ++i) {
+            if (i == 0 || pairs[i].first != pairs[i - 1].first) {
+                unique_atoms.push_back(pairs[i].first);
+                atom_offsets.push_back(static_cast<int64_t>(i));
+            }
+            src_rows.push_back(pairs[i].second);
+        }
+        atom_offsets.push_back(static_cast<int64_t>(pairs.size()));
+
+        num_bwd_unique_ = static_cast<int64_t>(unique_atoms.size());
+        bwd_unique_atoms_ = torch::tensor(unique_atoms, torch::dtype(torch::kInt64)).to(dev);
+        bwd_atom_offsets_ = torch::tensor(atom_offsets, torch::dtype(torch::kInt64)).to(dev);
+        bwd_src_rows_ = torch::tensor(src_rows, torch::dtype(torch::kInt64)).to(dev);
+    }
+
     if (realloc_sync) {
         sync_handle = create_and_export_sync_handle();
         TORCH_CHECK(sync_handle.size() == handle_size, "Mismatched sync handle size");
         ++sync_alloc_count_;
         flags |= kReallocSync;
     }
-
-    err = cudaSetDevice(prev_device);
-    TORCH_CHECK(err == cudaSuccess, "cudaSetDevice (restore) failed: ", cudaGetErrorString(err));
 
     IPCRankMetadataHeader hdr{};
     hdr.num_local = num_local_;
@@ -542,9 +633,7 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
                 "connect: expected metadata for ", world_size_, " ranks, got ",
                 all_rank_metadata.size());
 
-    int prev_device = 0;
-    cudaGetDevice(&prev_device);
-    cudaSetDevice(device_id_);
+    CudaDeviceGuard dev_guard(device_id_);
 
     std::vector<int64_t> all_num_local(world_size_);
     std::vector<int64_t> all_max_f(world_size_);
@@ -838,9 +927,34 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         setup_sync(all_sync_handles);
     }
 
+    // Unconditionally rebuild neighbor-only sync word pointers for the current topology.
+    std::vector<int64_t> nbr_ptrs;
+    if (sync_setup_) {
+        nbr_ptrs.reserve(static_cast<size_t>(world_size_));
+        for (int64_t r = 0; r < world_size_; ++r) {
+            if (r == rank_)
+                continue;
+            const bool has_send = (so[r + 1] - so[r]) > 0;
+            const bool has_recv = (ro[r + 1] - ro[r]) > 0;
+            if ((has_send || has_recv) && remote_counters_[r] != 0) {
+                nbr_ptrs.push_back(static_cast<int64_t>(remote_counters_[r]));
+            }
+        }
+    }
+    num_neighbors_ = static_cast<int64_t>(nbr_ptrs.size());
+    if (num_neighbors_ > 0) {
+        neighbor_word_ptrs_ = torch::tensor(nbr_ptrs, torch::dtype(torch::kInt64)).to(device);
+    } else {
+        neighbor_word_ptrs_.reset();
+    }
+
     pending_release_buffers_.clear();
 
-    cudaSetDevice(prev_device);
+    if (graph_capture_mode_) {
+        refresh_dev_meta();
+    } else {
+        dev_meta_ready_ = false;
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -858,6 +972,7 @@ void IPCExchanger::setup(torch::Tensor x_buffer, torch::Tensor grad_recv_buffer,
     if (is_setup_)
         teardown();
 
+    dev_meta_ready_ = false;
     rank_ = rank;
     world_size_ = world_size;
     max_feature_dim_ = feature_dim;
@@ -1433,12 +1548,232 @@ void IPCExchanger::set_watchdog_flags(torch::Tensor local_flag, torch::Tensor gl
     }
     watchdog_local_ = local_flag;
     watchdog_global_ = global_flag;
+    if (is_setup_ && graph_capture_mode_) {
+        refresh_dev_meta();
+    }
 }
 
 void IPCExchanger::clear_watchdog_flags()
 {
     watchdog_local_.reset();
     watchdog_global_.reset();
+    if (is_setup_ && graph_capture_mode_) {
+        refresh_dev_meta();
+    }
+}
+
+void IPCExchanger::sync_device_counter_to_host()
+{
+    if (!sync_setup_ || local_counter_ == nullptr)
+        return;
+    CudaDeviceGuard dev_guard(device_id_);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_id_).stream();
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    auto err = cudaStreamIsCapturing(stream, &cap);
+    TORCH_CHECK(err == cudaSuccess, "cudaStreamIsCapturing failed: ", cudaGetErrorString(err));
+    TORCH_CHECK(cap == cudaStreamCaptureStatusNone,
+                "IPCExchanger: cannot sync device counter during a CUDA-graph capture");
+    uint32_t host_counter = 0;
+    err = cudaMemcpyAsync(&host_counter, local_counter_, sizeof(uint32_t), cudaMemcpyDeviceToHost,
+                          stream);
+    TORCH_CHECK(err == cudaSuccess,
+                "sync_device_counter_to_host memcpy failed: ", cudaGetErrorString(err));
+    err = cudaStreamSynchronize(stream);
+    TORCH_CHECK(err == cudaSuccess,
+                "sync_device_counter_to_host sync failed: ", cudaGetErrorString(err));
+    call_counter_ = host_counter;
+}
+
+void IPCExchanger::refresh_dev_meta()
+{
+    dev_meta_ready_ = false;
+    if (!graph_capture_mode_ || num_slots_ < 2 || !is_setup_ || !sync_setup_ ||
+        local_counter_ == nullptr || !sync_word_ptrs_.defined() || x_buf_ptr_ == nullptr ||
+        g_buf_ptr_ == nullptr) {
+        return;
+    }
+
+    CudaDeviceGuard dev_guard(device_id_);
+    cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_id_).stream();
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    auto err = cudaStreamIsCapturing(stream, &cap);
+    TORCH_CHECK(err == cudaSuccess, "cudaStreamIsCapturing failed: ", cudaGetErrorString(err));
+    TORCH_CHECK(cap == cudaStreamCaptureStatusNone,
+                "IPCExchanger: halo push state changed during a CUDA-graph capture (setup / "
+                "drift-flag wiring / graph_capture_mode change must happen outside the capture)");
+
+    DevPushMeta h{};
+    h.x_buf = x_buf_ptr_;
+    h.x_slot_stride = x_slot_stride_;
+    h.g_buf = g_buf_ptr_;
+    h.g_slot_stride = g_slot_stride_;
+    h.send_idx = (send_local_indices_.defined() && send_local_indices_.numel() > 0)
+            ? send_local_indices_.data_ptr<int64_t>()
+            : nullptr;
+    h.send_off = send_offsets_.data_ptr<int64_t>();
+    h.recv_off = recv_offsets_.data_ptr<int64_t>();
+    h.bwd_unique_atoms = (num_bwd_unique_ > 0 && bwd_unique_atoms_.defined())
+            ? bwd_unique_atoms_.data_ptr<int64_t>()
+            : nullptr;
+    h.bwd_atom_offsets = (num_bwd_unique_ > 0 && bwd_atom_offsets_.defined())
+            ? bwd_atom_offsets_.data_ptr<int64_t>()
+            : nullptr;
+    h.bwd_src_rows = (total_send_ > 0 && bwd_src_rows_.defined())
+            ? bwd_src_rows_.data_ptr<int64_t>()
+            : nullptr;
+    h.fwd = reinterpret_cast<const PushTarget *>(fwd_targets_.data_ptr());
+    h.bwd = reinterpret_cast<const PushTarget *>(bwd_targets_.data_ptr());
+    h.my_counter = local_counter_;
+    h.peer_words = sync_word_ptrs_.data_ptr<int64_t>();
+    h.neighbor_words = (num_neighbors_ > 0 && neighbor_word_ptrs_.defined())
+            ? neighbor_word_ptrs_.data_ptr<int64_t>()
+            : nullptr;
+    h.wd_local = (watchdog_local_.defined() && sync_word_ptrs_.defined())
+            ? watchdog_local_.data_ptr<int32_t>()
+            : nullptr;
+    h.wd_global = (watchdog_global_.defined() && sync_word_ptrs_.defined())
+            ? watchdog_global_.data_ptr<int32_t>()
+            : nullptr;
+    h.num_local = num_local_;
+    h.total_send = total_send_;
+    h.total_recv = total_recv_;
+    h.num_bwd_unique = num_bwd_unique_;
+    h.world_size = world_size_;
+    h.rank = rank_;
+    h.num_neighbors = num_neighbors_;
+
+    if (dev_meta_ == nullptr) {
+        err = cudaMalloc(reinterpret_cast<void **>(&dev_meta_), sizeof(DevPushMeta));
+        TORCH_CHECK(err == cudaSuccess,
+                    "cudaMalloc(DevPushMeta) failed: ", cudaGetErrorString(err));
+    }
+    err = cudaMemcpyAsync(dev_meta_, &h, sizeof(h), cudaMemcpyHostToDevice, stream);
+    TORCH_CHECK(err == cudaSuccess, "DevPushMeta upload failed: ", cudaGetErrorString(err));
+    err = cudaStreamSynchronize(stream);
+    TORCH_CHECK(err == cudaSuccess, "DevPushMeta upload sync failed: ", cudaGetErrorString(err));
+    dev_meta_ready_ = true;
+}
+
+void IPCExchanger::set_graph_capture_mode(bool enabled)
+{
+    if (!(is_setup_ || sync_setup_)) {
+        graph_capture_mode_ = enabled;
+        if (!enabled)
+            dev_meta_ready_ = false;
+        return;
+    }
+
+    {
+        CudaDeviceGuard dev_guard(device_id_);
+        cudaStream_t stream = c10::cuda::getCurrentCUDAStream(device_id_).stream();
+        cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+        auto err = cudaStreamIsCapturing(stream, &cap);
+        TORCH_CHECK(err == cudaSuccess,
+                    "cudaStreamIsCapturing failed: ", cudaGetErrorString(err));
+        TORCH_CHECK(cap == cudaStreamCaptureStatusNone,
+                    "IPCExchanger: cannot change graph_capture_mode during CUDA-graph capture");
+    }
+
+    if (sync_setup_ && local_counter_ != nullptr) {
+        sync_device_counter_to_host();
+    }
+
+    graph_capture_mode_ = enabled;
+    if (enabled && is_setup_) {
+        refresh_dev_meta();
+    } else if (!enabled) {
+        dev_meta_ready_ = false;
+    }
+}
+
+torch::Tensor IPCExchanger::exchange_forward(const torch::Tensor &local_features, int64_t n_out,
+                                             cudaStream_t stream,
+                                             int64_t /*ce_threshold_bytes*/)
+{
+    if (!graph_capture_mode_ || !dev_meta_ready_) {
+        return {};
+    }
+
+    if (n_out < 0)
+        n_out = num_local_ + total_recv_;
+
+    TORCH_CHECK(local_features.dim() == 2 && local_features.is_cuda(),
+                "local_features must be 2-D CUDA tensor [num_local=", num_local_, ", F], got ",
+                local_features.sizes());
+    TORCH_CHECK(local_features.device().index() == device_id_,
+                "local_features device (", local_features.device().index(),
+                ") != IPCExchanger device (", device_id_, ")");
+    TORCH_CHECK(local_features.scalar_type() == torch::kFloat,
+                "local_features must be float32 CUDA tensor");
+    TORCH_CHECK(local_features.size(0) == num_local_,
+                "local_features num_local mismatch: expected ", num_local_,
+                ", got ", local_features.size(0));
+    const int64_t F = local_features.size(1);
+    TORCH_CHECK(F > 0 && F <= max_feature_dim_,
+                "feature_dim ", F, " not in [1, ", max_feature_dim_, "]");
+    TORCH_CHECK(n_out >= num_local_ + total_recv_,
+                "n_out (", n_out, ") < num_local + total_recv (", num_local_ + total_recv_, ")");
+    TORCH_CHECK(num_local_ > 0 || n_out == total_recv_, "padding rows need a local row 0");
+
+    CudaDeviceGuard dev_guard(device_id_);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    auto err = cudaStreamIsCapturing(stream, &cap);
+    TORCH_CHECK(err == cudaSuccess, "cudaStreamIsCapturing failed: ", cudaGetErrorString(err));
+    const bool capturing = (cap != cudaStreamCaptureStatusNone);
+    const bool sync_watchdog = !capturing && watchdog_local_.defined() &&
+            watchdog_global_.defined() && sync_word_ptrs_.defined();
+
+    auto x = local_features.contiguous();
+    auto out = torch::empty({ n_out, F }, x.options());
+    if (num_local_ > 0)
+        out.narrow(0, 0, num_local_).copy_(x);
+    launch_dev_push(true, x.data_ptr<float>(), dev_meta_, F, grad_cap_rows_, stream);
+    launch_dev_sync(dev_meta_, world_size_, sync_watchdog, stream);
+    launch_dev_gather_ghosts(out.data_ptr<float>(), x.data_ptr<float>(), dev_meta_, num_local_,
+                             n_out, F, stream);
+    if (!capturing)
+        ++call_counter_;
+    return out;
+}
+
+torch::Tensor IPCExchanger::exchange_backward(const torch::Tensor &grad_output,
+                                              cudaStream_t stream)
+{
+    if (!graph_capture_mode_ || !dev_meta_ready_) {
+        return {};
+    }
+
+    TORCH_CHECK(grad_output.dim() == 2 && grad_output.is_cuda(),
+                "grad_output must be 2-D CUDA tensor [>= num_local + total_recv = ",
+                num_local_ + total_recv_, ", F], got ", grad_output.sizes());
+    TORCH_CHECK(grad_output.device().index() == device_id_,
+                "grad_output device (", grad_output.device().index(),
+                ") != IPCExchanger device (", device_id_, ")");
+    TORCH_CHECK(grad_output.scalar_type() == torch::kFloat,
+                "grad_output must be float32 CUDA tensor");
+    TORCH_CHECK(grad_output.size(0) >= num_local_ + total_recv_,
+                "grad_output row mismatch: expected >= ", num_local_ + total_recv_,
+                ", got ", grad_output.size(0));
+    const int64_t F = grad_output.size(1);
+    TORCH_CHECK(F > 0 && F <= max_feature_dim_,
+                "feature_dim ", F, " not in [1, ", max_feature_dim_, "]");
+
+    CudaDeviceGuard dev_guard(device_id_);
+    cudaStreamCaptureStatus cap = cudaStreamCaptureStatusNone;
+    auto err = cudaStreamIsCapturing(stream, &cap);
+    TORCH_CHECK(err == cudaSuccess, "cudaStreamIsCapturing failed: ", cudaGetErrorString(err));
+    const bool capturing = (cap != cudaStreamCaptureStatusNone);
+    const bool sync_watchdog = !capturing && watchdog_local_.defined() &&
+            watchdog_global_.defined() && sync_word_ptrs_.defined();
+
+    auto g = grad_output.contiguous();
+    launch_dev_push(false, g.data_ptr<float>(), dev_meta_, F, x_cap_rows_, stream);
+    auto grad_input = g.narrow(0, 0, num_local_).clone();
+    launch_dev_sync(dev_meta_, world_size_, sync_watchdog, stream);
+    launch_dev_bwd_reduce(grad_input.data_ptr<float>(), dev_meta_, F, grad_cap_rows_, stream);
+    if (!capturing)
+        ++call_counter_;
+    return grad_input;
 }
 
 void IPCExchanger::build_sync_word_ptrs()
@@ -1455,6 +1790,18 @@ void IPCExchanger::build_sync_word_ptrs()
 
 void IPCExchanger::teardown()
 {
+    dev_meta_ready_ = false;
+    x_buf_ptr_ = nullptr;
+    x_slot_stride_ = 0;
+    g_buf_ptr_ = nullptr;
+    g_slot_stride_ = 0;
+    bwd_unique_atoms_.reset();
+    bwd_atom_offsets_.reset();
+    bwd_src_rows_.reset();
+    num_bwd_unique_ = 0;
+    neighbor_word_ptrs_.reset();
+    num_neighbors_ = 0;
+
     if (sync_use_fabric_) {
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
         for (auto &mapping : remote_sync_mappings_) {

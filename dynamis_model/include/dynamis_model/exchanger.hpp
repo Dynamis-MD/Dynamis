@@ -23,6 +23,9 @@ struct PushTarget {
 // Check if fabric handles (CU_MEM_HANDLE_TYPE_FABRIC / multi-node NVLink) are supported.
 bool supports_fabric_handles(int device_id = -1);
 
+class IPCExchanger;
+struct DevPushMeta;
+
 // Abstract C++ communication transport backend interface.
 // Concrete implementations (IPCExchanger, future LibfabricBackend / NCCLBackend)
 // manage transport-registered buffers, opaque connection metadata, and push execution
@@ -65,6 +68,25 @@ public:
     // Optional drift-watchdog piggyback (no-op for backends that do not piggyback on sync words).
     virtual void set_watchdog_flags(torch::Tensor local_flag, torch::Tensor global_flag) {}
     virtual void clear_watchdog_flags() {}
+
+    // Optional transport-managed graph-capture / replay-safe exchange hooks.
+    // Backends returning an undefined tensor from exchange_forward/exchange_backward
+    // fall back to FeatureExchanger's generic slot-based path.
+    virtual bool replay_safe() const { return false; }
+    virtual void set_graph_capture_mode(bool /*enabled*/) {}
+    virtual bool graph_capture_mode() const { return false; }
+    virtual torch::Tensor exchange_forward(const torch::Tensor & /*local_features*/,
+                                           int64_t /*n_out*/,
+                                           cudaStream_t /*stream*/,
+                                           int64_t /*ce_threshold_bytes*/)
+    {
+        return {};
+    }
+    virtual torch::Tensor exchange_backward(const torch::Tensor & /*grad_output*/,
+                                            cudaStream_t /*stream*/)
+    {
+        return {};
+    }
 
     virtual void teardown() = 0;
     virtual bool is_setup() const = 0;
@@ -156,6 +178,15 @@ public:
     static constexpr int kSyncWords = 4;
     void set_watchdog_flags(torch::Tensor local_flag, torch::Tensor global_flag) override;
     void clear_watchdog_flags() override;
+
+    // --- Graph-capture / replay-safe exchange hooks ---
+    bool replay_safe() const override { return graph_capture_mode_ && dev_meta_ready_; }
+    void set_graph_capture_mode(bool enabled) override;
+    bool graph_capture_mode() const override { return graph_capture_mode_; }
+    torch::Tensor exchange_forward(const torch::Tensor &local_features, int64_t n_out,
+                                   cudaStream_t stream, int64_t ce_threshold_bytes) override;
+    torch::Tensor exchange_backward(const torch::Tensor &grad_output,
+                                    cudaStream_t stream) override;
 
     void teardown() override;
 
@@ -257,6 +288,23 @@ private:
     torch::Tensor watchdog_global_; // int32 [1]
     torch::Tensor sync_word_ptrs_;  // int64 [W] on device: base of every rank's sync word
     void build_sync_word_ptrs();
+
+    // Encapsulated device-sync / replay-safe state
+    DevPushMeta *dev_meta_ = nullptr; // allocated once, never moves; freed in ~IPCExchanger()
+    bool dev_meta_ready_ = false;
+    bool graph_capture_mode_ = false;
+    float *x_buf_ptr_ = nullptr;
+    int64_t x_slot_stride_ = 0;
+    float *g_buf_ptr_ = nullptr;
+    int64_t g_slot_stride_ = 0;
+    torch::Tensor bwd_unique_atoms_; // int64 [num_bwd_unique]
+    torch::Tensor bwd_atom_offsets_; // int64 [num_bwd_unique + 1]
+    torch::Tensor bwd_src_rows_;     // int64 [total_send]
+    int64_t num_bwd_unique_ = 0;
+    torch::Tensor neighbor_word_ptrs_; // int64 [num_neighbors]
+    int64_t num_neighbors_ = 0;
+    void refresh_dev_meta();
+    void sync_device_counter_to_host();
 };
 
 using IPCBackend = IPCExchanger;
@@ -292,31 +340,48 @@ public:
     void complete_setup(const std::vector<std::vector<uint8_t>> &all_rank_metadata);
 
     // --- Public exchange interface (works for any F <= max_feature_dim) ---
-    torch::Tensor feature_push_forward(const torch::Tensor &local_features);
+    // forward:  [num_local, F] -> [n_out, F] = local rows | ghost rows (total_recv)
+    //           | padding rows (copies of row 0) up to n_out (-1: num_local + total_recv).
+    // backward: [num_local + total_recv, F] (or >= when allow_padded=true) -> [num_local, F].
+    torch::Tensor feature_push_forward(const torch::Tensor &local_features, int64_t n_out = -1);
 
     torch::Tensor feature_push_forward(
         const torch::Tensor &local_features,
         const dynamis_state::PartitionMessagePassingInfo &partition_info)
     {
-        return feature_push_forward(local_features);
+        return feature_push_forward(local_features, -1);
     }
 
-    torch::Tensor feature_push_backward(const torch::Tensor &grad_output);
+    torch::Tensor feature_push_backward(const torch::Tensor &grad_output,
+                                        bool allow_padded = false);
 
     torch::Tensor feature_push_backward(
         const torch::Tensor &grad_output,
         const torch::IntArrayRef &grad_input_shape,
         const dynamis_state::PartitionMessagePassingInfo &partition_info)
     {
-        return feature_push_backward(grad_output);
+        return feature_push_backward(grad_output, false);
     }
+
+    bool replay_safe() const { return backend_ && backend_->replay_safe(); }
+    void set_graph_capture_mode(bool enabled)
+    {
+        TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
+        backend_->set_graph_capture_mode(enabled);
+    }
+    bool graph_capture_mode() const { return backend_ && backend_->graph_capture_mode(); }
 
     // --- Watchdog & lifecycle ---
     void set_watchdog_flags(torch::Tensor local_flag, torch::Tensor global_flag)
     {
+        TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
         backend_->set_watchdog_flags(local_flag, global_flag);
     }
-    void clear_watchdog_flags() { backend_->clear_watchdog_flags(); }
+    void clear_watchdog_flags()
+    {
+        TORCH_CHECK(backend_ != nullptr, "FeatureExchanger: backend is null");
+        backend_->clear_watchdog_flags();
+    }
 
     void teardown();
     bool is_setup() const { return backend_ && backend_->is_setup(); }

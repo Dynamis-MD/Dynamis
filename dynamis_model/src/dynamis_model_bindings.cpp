@@ -75,12 +75,13 @@ PYBIND11_MODULE(dynamis_model_impl, m)
             .def("complete_setup", &dynamis_model::FeatureExchanger::complete_setup,
                  "Connect to peers using all-gathered metadata bytes from all ranks",
                  py::arg("all_rank_metadata"))
-            // --- Public exchange interface (1-arg and legacy 2/3-arg overloads) ---
+            // --- Public exchange interface (unified and legacy overloads) ---
             .def("feature_push_forward",
-                 py::overload_cast<const torch::Tensor &>(
+                 py::overload_cast<const torch::Tensor &, int64_t>(
                          &dynamis_model::FeatureExchanger::feature_push_forward),
-                 "Push features forward to neighbors for any width F <= max_feature_dim",
-                 py::arg("local_features"))
+                 "Push features forward to neighbors for any width F <= max_feature_dim; n_out "
+                 "pads with copies of row 0",
+                 py::arg("local_features"), py::arg("n_out") = -1)
             .def("feature_push_forward",
                  py::overload_cast<const torch::Tensor &,
                                    const dynamis_state::PartitionMessagePassingInfo &>(
@@ -88,16 +89,20 @@ PYBIND11_MODULE(dynamis_model_impl, m)
                  "Push features forward to neighbors", py::arg("local_features"),
                  py::arg("partition_info"))
             .def("feature_push_backward",
-                 py::overload_cast<const torch::Tensor &>(
+                 py::overload_cast<const torch::Tensor &, bool>(
                          &dynamis_model::FeatureExchanger::feature_push_backward),
                  "Push feature gradients backward to neighbors for any width F <= max_feature_dim",
-                 py::arg("grad_output"))
+                 py::arg("grad_output"), py::arg("allow_padded") = false)
             .def("feature_push_backward",
                  py::overload_cast<const torch::Tensor &, const torch::IntArrayRef &,
                                    const dynamis_state::PartitionMessagePassingInfo &>(
                          &dynamis_model::FeatureExchanger::feature_push_backward),
                  "Push feature gradients backward to neighbors", py::arg("grad_output"),
                  py::arg("grad_input_shape"), py::arg("partition_info"))
+            .def("replay_safe", &dynamis_model::FeatureExchanger::replay_safe)
+            .def("set_graph_capture_mode",
+                 &dynamis_model::FeatureExchanger::set_graph_capture_mode, py::arg("enabled"))
+            .def("graph_capture_mode", &dynamis_model::FeatureExchanger::graph_capture_mode)
             // --- IPC configuration & legacy helpers ---
             .def_static("supports_fabric_handles",
                         &dynamis_model::FeatureExchanger::supports_fabric_handles,
