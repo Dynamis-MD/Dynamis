@@ -58,7 +58,7 @@ class SimulatorConfig:
     timestep_fs: float = 0.5  # Integration timestep in femtoseconds
     total_steps: int = 1000  # Total number of MD steps to run
     initial_temperature_K: float  # Kelvin; velocities are sampled at it if all zero
-    velocity_seed: int = 0  # Seed for that sampling, shared by all ranks
+    velocity_seed: int = 0  # Seeds that sampling and the integrator noise
 
     # Spatial decomposition
     side_length_angstrom: float = (
@@ -104,7 +104,9 @@ class SimulatorConfig:
             zero (or missing). Non-zero input velocities are kept.
             0.0 keeps a zero-velocity start.
         velocity_seed (int): Seed for that sampling. Every rank samples the whole
-            system from it, so all ranks agree regardless of world size.
+            system from it, so all ranks agree regardless of world size. Also seeds
+            stochastic integrators (Langevin), mixed with the rank so every rank
+            draws independent noise.
         cutoff_angstrom (float): NNP neighbour cutoff radius in Ångstroms.
         ghost_buffer_angstrom (float): Extra radius for ghost atom selection in Ångstroms.
         partition_algorithm (str): Algorithm for spatial partitioning ("sfc_morton", "sfc_hilbert", "kdtree", "simple").
@@ -149,6 +151,13 @@ def _initialize_velocities(
     molecular_info.atom_velocities = sample_maxwell_boltzmann(
         molecular_info.atom_types, temperature_K, seed
     )
+
+
+def _rank_seed(seed: int, rank: int) -> int:
+    """Per-rank integrator seed. Scaling the seed past any rank count keeps
+    (seed, rank) pairs distinct, so replicas with consecutive seeds don't share
+    noise streams."""
+    return (seed * 1_000_003 + rank) % 2**63
 
 
 class Simulator:
@@ -287,6 +296,9 @@ class Simulator:
             self.config.initial_temperature_K,
             self.config.velocity_seed,
         )
+        self.integrator.seed(
+            _rank_seed(self.config.velocity_seed, dist_env.global_rank), self.device
+        )
 
         # TODO figure out what author should be
         self.writer: TrajectoryWriter = TrajectoryWriter(
@@ -318,13 +330,17 @@ class Simulator:
 
         # (2) initialize simulator state from the global system and partition it.
         self.initialize_simulator_state(global_mol_info, device=self.device)
-
-        # (3) Repartition if needed and update writer atom-count metadata.
-        self.sync_and_repartition(device=self.device)
+        # A reused integrator would otherwise start from the previous system's forces.
+        self.integrator.reset()
+        self.writer.update_atom_counts(
+            self.state.local_partition_info.atom_counts.to(torch.uint32)
+        )
 
     def sync_and_repartition(self, device: Optional[torch.device] = None) -> None:
-        self.state.sync_and_repartition()
-        # TODO: ADD appropriate barriers/synchronization if needed here
+        # The integrator's forces are at the current positions, which a repartition
+        # does not move: carry them over rather than paying a model call to recompute.
+        forces = getattr(self.integrator, "prev_forces", None)
+        forces = self.state.sync_and_repartition(carry=forces)
         self.model.initialize_buffers(
             self.state.local_partition_info, device=device if device else self.device
         )
@@ -332,7 +348,10 @@ class Simulator:
             self.writer.update_atom_counts(
                 self.state.local_partition_info.atom_counts.to(torch.uint32)
             )
-        self.integrator.reset()
+        if forces is None:
+            self.integrator.reset()
+        else:
+            self.integrator.prev_forces = forces
         self._reset_drift_flags()  # state.sync_and_repartition() re-latched the reference
 
     def rebuild_halo(self, device: Optional[torch.device] = None) -> None:
@@ -380,7 +399,8 @@ class Simulator:
         return False
 
     def should_rebalance(self, step: int) -> bool:
-        if self.config.rebalance_interval == 0:
+        # One rank owns every atom: a repartition would change nothing.
+        if self.config.rebalance_interval == 0 or self.dist_environment.world_size == 1:
             return False
         if step % self.config.rebalance_interval == 0:
             return True
@@ -459,7 +479,8 @@ class Simulator:
                 # Read the last step's drift word before repartitioning, which clears
                 # it: a breach on that step must still be recorded.
                 tripped = total_done > 0 and self.drift_watchdog_tripped()
-                rebalance = self.should_rebalance(total_done)
+                # setup() has just partitioned: no repartition at step 0.
+                rebalance = total_done > 0 and self.should_rebalance(total_done)
                 if rebalance:
                     self.timer.start("repartition", TimerClass.Other)
                     self.sync_and_repartition()

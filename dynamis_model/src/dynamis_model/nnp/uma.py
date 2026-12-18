@@ -928,7 +928,7 @@ def _node_headroom(exchanger) -> float | None:
 
 class _PrevalidatedAtomicData(AtomicData):
     """AtomicData built by UMAModel.__call__ from tensors that are consistent by construction: no per-call
-    validate() (host syncs). Used on the fused_graph path only; everything else is fairchem's AtomicData."""
+    validate() (host syncs)."""
 
     def validate(self):
         pass
@@ -1186,8 +1186,11 @@ class UMAModel(DynamisModel):
                 return single_atom_result
 
         # Regular model prediction path
-        # this needs to be .clone() to avoid issues with graph parallel modifying this data with MOLE
-        data_device = data.to(self.device).clone()
+        # this needs to be a clone to avoid issues with graph parallel modifying this data with MOLE; AtomicData.clone()
+        # re-validates (~10 host syncs), fast_clone copies the same tensors without it
+        from dynamis_model.nnp.uma_fused.graphed_predict import fast_clone
+
+        data_device = fast_clone(data.to(self.device))
 
         dtype = self.predictor.inference_settings.base_precision_dtype
         if not self.predictor._warned_upcast:
@@ -1381,10 +1384,9 @@ class UMAModel(DynamisModel):
             if spin is None:
                 spin = torch.ones(num_systems, dtype=torch.long, device=device)
 
-            # fused_graph: AtomicData.validate() = 3 host syncs + ~0.3 ms of asserts per call; the tensors built here
-            # are consistent by construction (the graph re-checks shapes / keys at capture) -> the subclass without it
-            data_cls = _PrevalidatedAtomicData if self.fused_graph else AtomicData
-            data = data_cls(
+            # AtomicData.validate() = 3 host syncs + ~0.3 ms of asserts per call; the tensors built here are consistent by
+            # construction (fused_graph: the graph also re-checks shapes / keys at capture) -> the subclass without it
+            data = _PrevalidatedAtomicData(
                 positions,
                 atom_types,
                 cell,
