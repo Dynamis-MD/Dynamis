@@ -1,15 +1,26 @@
 // ipc_exchange_kernels.cu — CUDA kernels for one-sided push feature exchange.
 //
 // Single-kernel design: one kernel launch pushes to ALL peers simultaneously.
-// Each thread handles one (atom, feature_element) pair. A binary search over
-// send_offsets determines the target peer rank.
+// Each thread handles one (atom, word) pair where the word type T is selected
+// dynamically based on row byte size and pointer/stride alignment (up to uint4 / 16B).
+// A binary search over send_offsets determines the target peer rank.
 
 #include "dynamis_model/exchanger.hpp"
 #include <cuda_runtime.h>
+#include <algorithm>
 #include <cstdint>
 
 namespace dynamis_model
 {
+
+static inline int64_t select_copy_width(int64_t row_bytes, uintptr_t align_bits)
+{
+    if ((row_bytes & 15) == 0 && (align_bits & 15) == 0) return 16;
+    if ((row_bytes & 7) == 0 && (align_bits & 7) == 0) return 8;
+    if ((row_bytes & 3) == 0 && (align_bits & 3) == 0) return 4;
+    if ((row_bytes & 1) == 0 && (align_bits & 1) == 0) return 2;
+    return 1;
+}
 
 // Binary search: find the CSR segment that contains `idx`.
 // Returns r such that offsets[r] <= idx < offsets[r+1].
@@ -30,30 +41,31 @@ binary_search_segment(const int64_t *offsets, int64_t num_segments, int64_t idx)
 
 // Forward push kernel: gather from local x_buffer, write to peers' ghost regions.
 //
-// Grid: 1D over total_send * feature_dim.
+// Grid: 1D over total_send * width (where width = row_bytes / sizeof(T)).
 // Each thread computes:
-//   1. Which atom in the send list (atom_idx = linear / feature_dim)
-//   2. Which feature element (feat_idx = linear % feature_dim)
+//   1. Which atom in the send list (atom_idx = linear / width)
+//   2. Which word within the row (elem_idx = linear % width)
 //   3. Binary search send_offsets to find target peer rank
-//   4. Read from x[send_local_indices[atom_idx], feat_idx]
-//   5. Write to target's remote_ptr[(remote_offset + local_atom_in_segment) * feature_dim + feat_idx]
+//   4. Read from x[send_indices[atom_idx], elem_idx]
+//   5. Write to target's remote_ptr[(remote_offset + local_atom_in_segment) * width + elem_idx]
+template <typename T>
 __global__ void gather_and_push_kernel(
-    const float *__restrict__ x,               // [N_local + N_ghost, F]
+    const T *__restrict__ x,                    // [N_local + N_ghost, width]
     const int64_t *__restrict__ send_offsets,   // [W+1] CSR
     const int64_t *__restrict__ send_indices,   // [total_send]
     const PushTarget *__restrict__ targets,     // [W]
     int64_t total_send,
-    int64_t feature_dim,
+    int64_t width,
     int64_t world_size,
     int64_t slot)
 {
     int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t total_elements = total_send * feature_dim;
+    int64_t total_elements = total_send * width;
 
     for (int64_t i = tid; i < total_elements; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
     {
-        int64_t atom_idx = i / feature_dim;
-        int64_t feat_idx = i % feature_dim;
+        int64_t atom_idx = i / width;
+        int64_t elem_idx = i % width;
 
         // Find which peer this atom belongs to via binary search on send_offsets
         int64_t peer = binary_search_segment(send_offsets, world_size, atom_idx);
@@ -65,11 +77,12 @@ __global__ void gather_and_push_kernel(
 
         // Gather from local x
         int64_t src_atom = send_indices[atom_idx];
-        float val = x[src_atom * feature_dim + feat_idx];
+        T val = x[src_atom * width + elem_idx];
 
         // Write to remote ghost region (in active double-buffer slot)
-        int64_t dst_offset = (tgt.remote_offset + local_in_segment) * feature_dim + feat_idx;
-        float *dst_base = tgt.remote_ptr + slot * tgt.slot_stride;
+        int64_t dst_offset = (tgt.remote_offset + local_in_segment) * width + elem_idx;
+        T *dst_base = reinterpret_cast<T *>(
+            static_cast<uint8_t *>(tgt.remote_ptr) + slot * tgt.slot_stride_bytes);
         dst_base[dst_offset] = val;
     }
 
@@ -87,23 +100,24 @@ __global__ void gather_and_push_kernel(
 //
 // We push these to peer r's grad_recv_buffer at the offset where peer r
 // expects to receive gradients from us.
+template <typename T>
 __global__ void gather_ghost_grad_and_push_kernel(
-    const float *__restrict__ grad,            // [N_local + N_ghost, F] full gradient
+    const T *__restrict__ grad,                 // [N_local + N_ghost, width] full gradient
     const int64_t *__restrict__ recv_offsets,   // [W+1] CSR (this rank's)
     const PushTarget *__restrict__ targets,     // [W] backward push targets
     int64_t num_local,
     int64_t total_recv,
-    int64_t feature_dim,
+    int64_t width,
     int64_t world_size,
     int64_t slot)
 {
     int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t total_elements = total_recv * feature_dim;
+    int64_t total_elements = total_recv * width;
 
     for (int64_t i = tid; i < total_elements; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
     {
-        int64_t ghost_idx = i / feature_dim;  // index within ghost region [0, total_recv)
-        int64_t feat_idx = i % feature_dim;
+        int64_t ghost_idx = i / width;  // index within ghost region [0, total_recv)
+        int64_t elem_idx = i % width;
 
         // Find which peer owns this ghost atom
         int64_t peer = binary_search_segment(recv_offsets, world_size, ghost_idx);
@@ -114,11 +128,12 @@ __global__ void gather_ghost_grad_and_push_kernel(
         int64_t local_in_segment = ghost_idx - recv_offsets[peer];
 
         // Read gradient from ghost region (contiguous)
-        float val = grad[(num_local + ghost_idx) * feature_dim + feat_idx];
+        T val = grad[(num_local + ghost_idx) * width + elem_idx];
 
         // Write to peer's grad_recv_buffer (in active double-buffer slot)
-        int64_t dst_offset = (tgt.remote_offset + local_in_segment) * feature_dim + feat_idx;
-        float *dst_base = tgt.remote_ptr + slot * tgt.slot_stride;
+        int64_t dst_offset = (tgt.remote_offset + local_in_segment) * width + elem_idx;
+        T *dst_base = reinterpret_cast<T *>(
+            static_cast<uint8_t *>(tgt.remote_ptr) + slot * tgt.slot_stride_bytes);
         dst_base[dst_offset] = val;
     }
 
@@ -128,22 +143,23 @@ __global__ void gather_ghost_grad_and_push_kernel(
 // Gather-to-staging kernel: gather from scattered send_local_indices into
 // a contiguous local buffer. Writes are coalesced (sequential output).
 // Used as stage 1 of the CE path.
+template <typename T>
 __global__ void gather_to_staging_kernel(
-    const float *__restrict__ x,               // [N_local + N_ghost, F]
+    const T *__restrict__ x,                    // [N_local + N_ghost, width]
     const int64_t *__restrict__ send_indices,   // [total_send]
-    float *__restrict__ staging,                // [total_send, F] contiguous output
+    T *__restrict__ staging,                    // [total_send, width] contiguous output
     int64_t total_send,
-    int64_t feature_dim)
+    int64_t width)
 {
     int64_t tid = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-    int64_t total_elements = total_send * feature_dim;
+    int64_t total_elements = total_send * width;
 
     for (int64_t i = tid; i < total_elements; i += static_cast<int64_t>(gridDim.x) * blockDim.x)
     {
-        int64_t atom = i / feature_dim;
-        int64_t feat = i % feature_dim;
+        int64_t atom = i / width;
+        int64_t elem = i % width;
         int64_t src_atom = send_indices[atom];
-        staging[atom * feature_dim + feat] = x[src_atom * feature_dim + feat];
+        staging[atom * width + elem] = x[src_atom * width + elem];
     }
 }
 
@@ -155,28 +171,60 @@ void launch_gather_and_push(
     torch::Tensor send_local_indices,
     torch::Tensor fwd_targets,
     int64_t total_send,
-    int64_t feature_dim,
+    int64_t row_bytes,
     int64_t world_size,
     int64_t slot,
+    uintptr_t target_align_bits,
     cudaStream_t stream)
 {
-    if (total_send == 0)
+    if (total_send == 0 || row_bytes == 0)
         return;
 
-    int64_t total_elements = total_send * feature_dim;
+    uintptr_t align_bits = reinterpret_cast<uintptr_t>(x_buffer.data_ptr()) | target_align_bits;
+    int64_t copy_width = select_copy_width(row_bytes, align_bits);
+    int64_t width = row_bytes / copy_width;
+
+    int64_t total_elements = total_send * width;
     int threads = 256;
     int blocks = std::min(static_cast<int64_t>((total_elements + threads - 1) / threads),
                           static_cast<int64_t>(65535));
 
-    gather_and_push_kernel<<<blocks, threads, 0, stream>>>(
-        x_buffer.data_ptr<float>(),
-        send_offsets.data_ptr<int64_t>(),
-        send_local_indices.data_ptr<int64_t>(),
-        reinterpret_cast<const PushTarget *>(fwd_targets.data_ptr()),
-        total_send,
-        feature_dim,
-        world_size,
-        slot);
+    const void *x_ptr = x_buffer.data_ptr();
+    const int64_t *so_ptr = send_offsets.data_ptr<int64_t>();
+    const int64_t *si_ptr = send_local_indices.data_ptr<int64_t>();
+    const PushTarget *tgt_ptr = reinterpret_cast<const PushTarget *>(fwd_targets.data_ptr());
+
+    switch (copy_width) {
+        case 16:
+            gather_and_push_kernel<uint4><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint4 *>(x_ptr), so_ptr, si_ptr, tgt_ptr,
+                total_send, width, world_size, slot);
+            break;
+        case 8:
+            gather_and_push_kernel<uint64_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint64_t *>(x_ptr), so_ptr, si_ptr, tgt_ptr,
+                total_send, width, world_size, slot);
+            break;
+        case 4:
+            gather_and_push_kernel<uint32_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint32_t *>(x_ptr), so_ptr, si_ptr, tgt_ptr,
+                total_send, width, world_size, slot);
+            break;
+        case 2:
+            gather_and_push_kernel<uint16_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint16_t *>(x_ptr), so_ptr, si_ptr, tgt_ptr,
+                total_send, width, world_size, slot);
+            break;
+        default:
+            gather_and_push_kernel<uint8_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint8_t *>(x_ptr), so_ptr, si_ptr, tgt_ptr,
+                total_send, width, world_size, slot);
+            break;
+    }
+
+    auto err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess, "gather_and_push_kernel launch failed: ",
+                cudaGetErrorString(err));
 }
 
 void launch_gather_ghost_grad_and_push(
@@ -185,28 +233,59 @@ void launch_gather_ghost_grad_and_push(
     torch::Tensor bwd_targets,
     int64_t num_local,
     int64_t total_recv,
-    int64_t feature_dim,
+    int64_t row_bytes,
     int64_t world_size,
     int64_t slot,
+    uintptr_t target_align_bits,
     cudaStream_t stream)
 {
-    if (total_recv == 0)
+    if (total_recv == 0 || row_bytes == 0)
         return;
 
-    int64_t total_elements = total_recv * feature_dim;
+    uintptr_t align_bits = reinterpret_cast<uintptr_t>(grad.data_ptr()) | target_align_bits;
+    int64_t copy_width = select_copy_width(row_bytes, align_bits);
+    int64_t width = row_bytes / copy_width;
+
+    int64_t total_elements = total_recv * width;
     int threads = 256;
     int blocks = std::min(static_cast<int64_t>((total_elements + threads - 1) / threads),
                           static_cast<int64_t>(65535));
 
-    gather_ghost_grad_and_push_kernel<<<blocks, threads, 0, stream>>>(
-        grad.data_ptr<float>(),
-        recv_offsets.data_ptr<int64_t>(),
-        reinterpret_cast<const PushTarget *>(bwd_targets.data_ptr()),
-        num_local,
-        total_recv,
-        feature_dim,
-        world_size,
-        slot);
+    const void *grad_ptr = grad.data_ptr();
+    const int64_t *ro_ptr = recv_offsets.data_ptr<int64_t>();
+    const PushTarget *tgt_ptr = reinterpret_cast<const PushTarget *>(bwd_targets.data_ptr());
+
+    switch (copy_width) {
+        case 16:
+            gather_ghost_grad_and_push_kernel<uint4><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint4 *>(grad_ptr), ro_ptr, tgt_ptr,
+                num_local, total_recv, width, world_size, slot);
+            break;
+        case 8:
+            gather_ghost_grad_and_push_kernel<uint64_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint64_t *>(grad_ptr), ro_ptr, tgt_ptr,
+                num_local, total_recv, width, world_size, slot);
+            break;
+        case 4:
+            gather_ghost_grad_and_push_kernel<uint32_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint32_t *>(grad_ptr), ro_ptr, tgt_ptr,
+                num_local, total_recv, width, world_size, slot);
+            break;
+        case 2:
+            gather_ghost_grad_and_push_kernel<uint16_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint16_t *>(grad_ptr), ro_ptr, tgt_ptr,
+                num_local, total_recv, width, world_size, slot);
+            break;
+        default:
+            gather_ghost_grad_and_push_kernel<uint8_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint8_t *>(grad_ptr), ro_ptr, tgt_ptr,
+                num_local, total_recv, width, world_size, slot);
+            break;
+    }
+
+    auto err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess, "gather_ghost_grad_and_push_kernel launch failed: ",
+                cudaGetErrorString(err));
 }
 
 void launch_gather_to_staging(
@@ -214,23 +293,57 @@ void launch_gather_to_staging(
     torch::Tensor send_local_indices,
     torch::Tensor staging,
     int64_t total_send,
-    int64_t feature_dim,
+    int64_t row_bytes,
     cudaStream_t stream)
 {
-    if (total_send == 0)
+    if (total_send == 0 || row_bytes == 0)
         return;
 
-    int64_t total_elements = total_send * feature_dim;
+    uintptr_t align_bits = reinterpret_cast<uintptr_t>(x_buffer.data_ptr()) |
+                           reinterpret_cast<uintptr_t>(staging.data_ptr());
+    int64_t copy_width = select_copy_width(row_bytes, align_bits);
+    int64_t width = row_bytes / copy_width;
+
+    int64_t total_elements = total_send * width;
     int threads = 256;
     int blocks = std::min(static_cast<int64_t>((total_elements + threads - 1) / threads),
                           static_cast<int64_t>(65535));
 
-    gather_to_staging_kernel<<<blocks, threads, 0, stream>>>(
-        x_buffer.data_ptr<float>(),
-        send_local_indices.data_ptr<int64_t>(),
-        staging.data_ptr<float>(),
-        total_send,
-        feature_dim);
+    const void *x_ptr = x_buffer.data_ptr();
+    const int64_t *si_ptr = send_local_indices.data_ptr<int64_t>();
+    void *staging_ptr = staging.data_ptr();
+
+    switch (copy_width) {
+        case 16:
+            gather_to_staging_kernel<uint4><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint4 *>(x_ptr), si_ptr, static_cast<uint4 *>(staging_ptr),
+                total_send, width);
+            break;
+        case 8:
+            gather_to_staging_kernel<uint64_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint64_t *>(x_ptr), si_ptr,
+                static_cast<uint64_t *>(staging_ptr), total_send, width);
+            break;
+        case 4:
+            gather_to_staging_kernel<uint32_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint32_t *>(x_ptr), si_ptr,
+                static_cast<uint32_t *>(staging_ptr), total_send, width);
+            break;
+        case 2:
+            gather_to_staging_kernel<uint16_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint16_t *>(x_ptr), si_ptr,
+                static_cast<uint16_t *>(staging_ptr), total_send, width);
+            break;
+        default:
+            gather_to_staging_kernel<uint8_t><<<blocks, threads, 0, stream>>>(
+                static_cast<const uint8_t *>(x_ptr), si_ptr,
+                static_cast<uint8_t *>(staging_ptr), total_send, width);
+            break;
+    }
+
+    auto err = cudaGetLastError();
+    TORCH_CHECK(err == cudaSuccess, "gather_to_staging_kernel launch failed: ",
+                cudaGetErrorString(err));
 }
 
 // Drift-watchdog piggyback: bitwise OR of flag[slot] over every rank's sync word

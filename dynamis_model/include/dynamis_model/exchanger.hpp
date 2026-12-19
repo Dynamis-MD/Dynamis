@@ -13,11 +13,11 @@ namespace dynamis_model {
 // Pre-computed push target for a single peer rank.
 // Stored in device memory so the kernel can access it without host interaction.
 struct PushTarget {
-    float *remote_ptr;      // IPC-opened or Fabric-mapped pointer to peer's buffer (slot 0 base)
-    int64_t slot_stride;    // float offset between slot 0 and slot 1 on peer rank
-    int64_t remote_offset;  // atom offset in peer's slot where our data starts
-    int64_t send_start;     // start index in send_local_indices for this peer
-    int64_t send_count;     // number of atoms to push to this peer
+    void *remote_ptr;           // IPC-opened or Fabric-mapped pointer to peer's buffer (slot 0 base)
+    int64_t slot_stride_bytes;  // byte offset between slot 0 and slot 1 on peer rank
+    int64_t remote_offset;      // atom offset in peer's slot where our data starts
+    int64_t send_start;         // start index in send_local_indices for this peer
+    int64_t send_count;         // number of atoms to push to this peer
 };
 
 // Check if fabric handles (CU_MEM_HANDLE_TYPE_FABRIC / multi-node NVLink) are supported.
@@ -42,6 +42,17 @@ public:
                            int64_t rank,
                            int64_t world_size,
                            int64_t device_index) = 0;
+
+    // Byte-sized variant of Step 1: allocate transport-registered double buffers sized to
+    // max_row_bytes per atom row (aligned up to 16 bytes for vectorized pushes).
+    virtual std::vector<uint8_t>
+    prepare_local_metadata_bytes(torch::Tensor &x_buffer,
+                                 torch::Tensor &grad_recv_buffer,
+                                 const dynamis_state::PartitionMessagePassingInfo &partition_info,
+                                 int64_t max_row_bytes,
+                                 int64_t rank,
+                                 int64_t world_size,
+                                 int64_t device_index) = 0;
 
     // Step 2 of setup: connect to peers using the all-gathered metadata blobs from all ranks.
     virtual void connect(const std::vector<std::vector<uint8_t>> &all_rank_metadata) = 0;
@@ -91,6 +102,10 @@ public:
     // allocator). Required for CUDA IPC / Fabric handles.
     static torch::Tensor allocate_ipc_buffer(int64_t rows, int64_t cols, int64_t device_index);
 
+    // Typed variant supporting arbitrary PyTorch scalar types.
+    static torch::Tensor allocate_ipc_buffer_typed(int64_t rows, int64_t cols, int64_t device_index,
+                                                   torch::ScalarType dtype);
+
     // Export CUDA IPC / Fabric handle for a buffer allocated via allocate_ipc_buffer().
     std::vector<uint8_t> export_ipc_handle(torch::Tensor buffer);
 
@@ -103,6 +118,15 @@ public:
                            int64_t rank,
                            int64_t world_size,
                            int64_t device_index) override;
+
+    std::vector<uint8_t>
+    prepare_local_metadata_bytes(torch::Tensor &x_buffer,
+                                 torch::Tensor &grad_recv_buffer,
+                                 const dynamis_state::PartitionMessagePassingInfo &partition_info,
+                                 int64_t max_row_bytes,
+                                 int64_t rank,
+                                 int64_t world_size,
+                                 int64_t device_index) override;
 
     void connect(const std::vector<std::vector<uint8_t>> &all_rank_metadata) override;
 
@@ -150,6 +174,7 @@ public:
     // Accessors
     int64_t feature_dim() const { return max_feature_dim_; }
     int64_t max_feature_dim() const { return max_feature_dim_; }
+    int64_t max_row_bytes() const { return max_row_bytes_; }
     int64_t num_local() const { return num_local_; }
     int64_t total_send() const { return total_send_; }
     int64_t total_recv() const { return total_recv_; }
@@ -164,12 +189,28 @@ private:
         CUmemGenericAllocationHandle handle = 0;
     };
 
+    std::vector<uint8_t>
+    prepare_local_metadata_impl(torch::Tensor &x_buffer,
+                                torch::Tensor &grad_recv_buffer,
+                                const dynamis_state::PartitionMessagePassingInfo &partition_info,
+                                int64_t max_row_bytes,
+                                int64_t allocated_row_bytes,
+                                int64_t alloc_cols,
+                                torch::ScalarType alloc_dtype,
+                                int64_t rank,
+                                int64_t world_size,
+                                int64_t device_index);
+
     void launch_forward_impl(torch::Tensor x_slot_view, int64_t feature_dim, int64_t slot,
                              cudaStream_t stream, int64_t ce_threshold_bytes);
 
     int64_t rank_ = 0;
     int64_t world_size_ = 0;
     int64_t max_feature_dim_ = 0;
+    int64_t max_row_bytes_ = 0;
+    int64_t allocated_row_bytes_ = 0;
+    uintptr_t fwd_target_align_bits_ = 0;
+    uintptr_t bwd_target_align_bits_ = 0;
     int64_t num_local_ = 0;
     int64_t total_send_ = 0;
     int64_t total_recv_ = 0;
@@ -193,7 +234,7 @@ private:
     // Push targets for backward (write to peers' grad_recv_buffer)
     torch::Tensor bwd_targets_; // [W] PushTarget, device memory
 
-    // Staging buffer for CE path (local contiguous, [total_send, max_feature_dim])
+    // Staging buffer for CE path (local contiguous uint8, [total_send, allocated_row_bytes])
     torch::Tensor staging_buffer_;
 
     // Forward push targets (host copy) for CE path cudaMemcpyAsync calls

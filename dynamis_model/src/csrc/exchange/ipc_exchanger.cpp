@@ -15,16 +15,17 @@ namespace dynamis_model {
 // Forward declarations for kernel launchers (defined in ipc_exchange_kernels.cu)
 void launch_gather_and_push(torch::Tensor x_buffer, torch::Tensor send_offsets,
                             torch::Tensor send_local_indices, torch::Tensor fwd_targets,
-                            int64_t total_send, int64_t feature_dim, int64_t world_size,
-                            int64_t slot, cudaStream_t stream);
+                            int64_t total_send, int64_t row_bytes, int64_t world_size,
+                            int64_t slot, uintptr_t target_align_bits, cudaStream_t stream);
 
 void launch_gather_ghost_grad_and_push(torch::Tensor grad, torch::Tensor recv_offsets,
                                        torch::Tensor bwd_targets, int64_t num_local,
-                                       int64_t total_recv, int64_t feature_dim, int64_t world_size,
-                                       int64_t slot, cudaStream_t stream);
+                                       int64_t total_recv, int64_t row_bytes, int64_t world_size,
+                                       int64_t slot, uintptr_t target_align_bits,
+                                       cudaStream_t stream);
 
 void launch_gather_to_staging(torch::Tensor x_buffer, torch::Tensor send_local_indices,
-                              torch::Tensor staging, int64_t total_send, int64_t feature_dim,
+                              torch::Tensor staging, int64_t total_send, int64_t row_bytes,
                               cudaStream_t stream);
 
 void launch_watchdog_or(torch::Tensor sync_word_ptrs, int64_t world_size, uint32_t slot,
@@ -35,9 +36,23 @@ static constexpr size_t kSyncBytes = IPCExchanger::kSyncWords * sizeof(uint32_t)
 
 namespace {
 
+static constexpr int64_t kRowAlignBytes = 16;
+
+static inline int64_t align_up_bytes(int64_t n, int64_t align = kRowAlignBytes)
+{
+    return ((n + align - 1) / align) * align;
+}
+
+static inline bool is_supported_elem_size(int64_t elem_size)
+{
+    return elem_size == 1 || elem_size == 2 || elem_size == 4 || elem_size == 8 ||
+           elem_size == 16;
+}
+
 struct IPCRankMetadataHeader {
     int64_t num_local;
-    int64_t max_feature_dim;
+    int64_t max_row_bytes;
+    int64_t allocated_row_bytes;
     int64_t num_slots;
     uint64_t handle_size;
 };
@@ -177,9 +192,16 @@ static void unregister_fabric_alloc(void *ptr)
 
 // ---------------------------------------------------------------------------
 
-torch::Tensor IPCExchanger::allocate_ipc_buffer(int64_t rows, int64_t cols, int64_t device_index)
+torch::Tensor IPCExchanger::allocate_ipc_buffer_typed(int64_t rows, int64_t cols,
+                                                       int64_t device_index,
+                                                       torch::ScalarType dtype)
 {
     TORCH_CHECK(rows >= 0 && cols >= 0, "rows and cols must be non-negative");
+
+    size_t elem_size = c10::elementSize(dtype);
+    TORCH_CHECK(is_supported_elem_size(static_cast<int64_t>(elem_size)),
+                "Unsupported element size for IPC buffer: ", elem_size, " bytes (dtype=", dtype,
+                ")");
 
     int prev_device;
     auto err = cudaGetDevice(&prev_device);
@@ -187,10 +209,10 @@ torch::Tensor IPCExchanger::allocate_ipc_buffer(int64_t rows, int64_t cols, int6
     err = cudaSetDevice(static_cast<int>(device_index));
     TORCH_CHECK(err == cudaSuccess, "cudaSetDevice failed: ", cudaGetErrorString(err));
 
-    size_t num_bytes = static_cast<size_t>(rows) * cols * sizeof(float);
-    // Minimum 1 float to avoid 0-byte allocation edge cases
+    size_t num_bytes = static_cast<size_t>(rows) * static_cast<size_t>(cols) * elem_size;
+    // Minimum allocation to avoid 0-byte allocation edge cases and preserve alignment
     if (num_bytes == 0)
-        num_bytes = sizeof(float);
+        num_bytes = std::max<size_t>(elem_size, 16);
 
 #if defined(CUDA_VERSION) && (CUDA_VERSION >= 12030)
     if (supports_fabric_handles(static_cast<int>(device_index))) {
@@ -243,8 +265,7 @@ torch::Tensor IPCExchanger::allocate_ipc_buffer(int64_t rows, int64_t cols, int6
                                   static_cast<int>(device_index) };
         register_fabric_alloc(raw_ptr, record);
 
-        auto options =
-                torch::TensorOptions().dtype(torch::kFloat).device(torch::kCUDA, device_index);
+        auto options = torch::TensorOptions().dtype(dtype).device(torch::kCUDA, device_index);
         auto tensor = torch::from_blob(
                 raw_ptr, { rows, cols },
                 [d_ptr, padded_size, alloc_handle](void *p) {
@@ -260,7 +281,7 @@ torch::Tensor IPCExchanger::allocate_ipc_buffer(int64_t rows, int64_t cols, int6
 #endif
 
     // Legacy cudaMalloc fallback path
-    float *ptr = nullptr;
+    void *ptr = nullptr;
     err = cudaMalloc(&ptr, num_bytes);
     TORCH_CHECK(err == cudaSuccess, "cudaMalloc failed for IPC buffer: ", cudaGetErrorString(err));
 
@@ -270,11 +291,16 @@ torch::Tensor IPCExchanger::allocate_ipc_buffer(int64_t rows, int64_t cols, int6
     err = cudaSetDevice(prev_device);
     TORCH_CHECK(err == cudaSuccess, "cudaSetDevice (restore) failed: ", cudaGetErrorString(err));
 
-    auto options = torch::TensorOptions().dtype(torch::kFloat).device(torch::kCUDA, device_index);
+    auto options = torch::TensorOptions().dtype(dtype).device(torch::kCUDA, device_index);
     auto tensor = torch::from_blob(
             ptr, { rows, cols }, /*deleter=*/[](void *p) { cudaFree(p); }, options);
 
     return tensor;
+}
+
+torch::Tensor IPCExchanger::allocate_ipc_buffer(int64_t rows, int64_t cols, int64_t device_index)
+{
+    return allocate_ipc_buffer_typed(rows, cols, device_index, torch::kFloat32);
 }
 
 IPCExchanger::~IPCExchanger()
@@ -310,19 +336,18 @@ std::vector<uint8_t> IPCExchanger::export_ipc_handle(torch::Tensor buffer)
 // Unified 2-step CommBackend setup (single collective in Python)
 // ---------------------------------------------------------------------------
 
-std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
+std::vector<uint8_t> IPCExchanger::prepare_local_metadata_impl(
     torch::Tensor &x_buffer,
     torch::Tensor &grad_recv_buffer,
     const dynamis_state::PartitionMessagePassingInfo &partition_info,
-    int64_t max_feature_dim,
+    int64_t max_row_bytes,
+    int64_t allocated_row_bytes,
+    int64_t alloc_cols,
+    torch::ScalarType alloc_dtype,
     int64_t rank,
     int64_t world_size,
     int64_t device_index)
 {
-    if (is_setup_ || sync_setup_)
-        teardown();
-
-    TORCH_CHECK(max_feature_dim > 0, "max_feature_dim must be positive, got ", max_feature_dim);
     TORCH_CHECK(world_size >= 1 && rank >= 0 && rank < world_size,
                 "Invalid rank (", rank, ") or world_size (", world_size, ")");
 
@@ -345,7 +370,8 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
 
     rank_ = rank;
     world_size_ = world_size;
-    max_feature_dim_ = max_feature_dim;
+    max_row_bytes_ = max_row_bytes;
+    allocated_row_bytes_ = allocated_row_bytes;
     num_local_ = num_local;
     total_send_ = total_send;
     total_recv_ = total_recv;
@@ -363,9 +389,10 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     int64_t x_rows_per_slot = std::max<int64_t>(1, num_local_ + total_recv_);
     int64_t grad_rows_per_slot = std::max<int64_t>(1, total_send_);
 
-    x_buffer = allocate_ipc_buffer(num_slots_ * x_rows_per_slot, max_feature_dim_, device_index);
-    grad_recv_buffer =
-            allocate_ipc_buffer(num_slots_ * grad_rows_per_slot, max_feature_dim_, device_index);
+    x_buffer = allocate_ipc_buffer_typed(num_slots_ * x_rows_per_slot, alloc_cols, device_index,
+                                         alloc_dtype);
+    grad_recv_buffer = allocate_ipc_buffer_typed(num_slots_ * grad_rows_per_slot, alloc_cols,
+                                                 device_index, alloc_dtype);
 
     auto x_handle = export_ipc_handle(x_buffer);
     auto grad_handle = export_ipc_handle(grad_recv_buffer);
@@ -379,7 +406,8 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
 
     IPCRankMetadataHeader hdr{};
     hdr.num_local = num_local_;
-    hdr.max_feature_dim = max_feature_dim_;
+    hdr.max_row_bytes = max_row_bytes_;
+    hdr.allocated_row_bytes = allocated_row_bytes_;
     hdr.num_slots = num_slots_;
     hdr.handle_size = static_cast<uint64_t>(x_handle.size());
 
@@ -402,6 +430,48 @@ std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
     return meta;
 }
 
+std::vector<uint8_t> IPCExchanger::prepare_local_metadata(
+    torch::Tensor &x_buffer,
+    torch::Tensor &grad_recv_buffer,
+    const dynamis_state::PartitionMessagePassingInfo &partition_info,
+    int64_t max_feature_dim,
+    int64_t rank,
+    int64_t world_size,
+    int64_t device_index)
+{
+    if (is_setup_ || sync_setup_)
+        teardown();
+
+    TORCH_CHECK(max_feature_dim > 0, "max_feature_dim must be positive, got ", max_feature_dim);
+    max_feature_dim_ = max_feature_dim;
+
+    int64_t row_bytes = max_feature_dim * static_cast<int64_t>(sizeof(float));
+    return prepare_local_metadata_impl(x_buffer, grad_recv_buffer, partition_info, row_bytes,
+                                       row_bytes, max_feature_dim, torch::kFloat, rank, world_size,
+                                       device_index);
+}
+
+std::vector<uint8_t> IPCExchanger::prepare_local_metadata_bytes(
+    torch::Tensor &x_buffer,
+    torch::Tensor &grad_recv_buffer,
+    const dynamis_state::PartitionMessagePassingInfo &partition_info,
+    int64_t max_row_bytes,
+    int64_t rank,
+    int64_t world_size,
+    int64_t device_index)
+{
+    if (is_setup_ || sync_setup_)
+        teardown();
+
+    TORCH_CHECK(max_row_bytes > 0, "max_row_bytes must be positive, got ", max_row_bytes);
+    int64_t alloc_row_bytes = align_up_bytes(max_row_bytes);
+    max_feature_dim_ = max_row_bytes;
+
+    return prepare_local_metadata_impl(x_buffer, grad_recv_buffer, partition_info, max_row_bytes,
+                                       alloc_row_bytes, alloc_row_bytes, torch::kUInt8, rank,
+                                       world_size, device_index);
+}
+
 void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_metadata)
 {
     TORCH_CHECK(static_cast<int64_t>(all_rank_metadata.size()) == world_size_,
@@ -413,7 +483,8 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
     cudaSetDevice(device_id_);
 
     std::vector<int64_t> all_num_local(world_size_);
-    std::vector<int64_t> all_max_f(world_size_);
+    std::vector<int64_t> all_max_row_bytes(world_size_);
+    std::vector<int64_t> all_alloc_row_bytes(world_size_);
     std::vector<int64_t> all_slots(world_size_);
     std::vector<std::vector<uint8_t>> all_x_handles(world_size_);
     std::vector<std::vector<uint8_t>> all_grad_handles(world_size_);
@@ -434,9 +505,14 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
                 sizeof(IPCRankMetadataHeader) + 3 * hdr.handle_size + ro_bytes;
         TORCH_CHECK(blob.size() == expected_size, "Metadata blob size mismatch from rank ", r,
                     ": expected ", expected_size, ", got ", blob.size());
+        TORCH_CHECK(hdr.max_row_bytes > 0 && hdr.allocated_row_bytes >= hdr.max_row_bytes,
+                    "Invalid row byte metadata from rank ", r,
+                    ": max_row_bytes=", hdr.max_row_bytes,
+                    ", allocated_row_bytes=", hdr.allocated_row_bytes);
 
         all_num_local[r] = hdr.num_local;
-        all_max_f[r] = hdr.max_feature_dim;
+        all_max_row_bytes[r] = hdr.max_row_bytes;
+        all_alloc_row_bytes[r] = hdr.allocated_row_bytes;
         all_slots[r] = hdr.num_slots;
 
         const uint8_t *p = blob.data() + sizeof(hdr);
@@ -479,13 +555,13 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
             int64_t n_local_r = all_num_local[r];
             int64_t total_recv_r = aro[r * (world_size_ + 1) + world_size_];
             int64_t slots_r = all_slots[r];
-            int64_t max_f_r = all_max_f[r];
+            int64_t alloc_row_bytes_r = all_alloc_row_bytes[r];
 
             // 1. Import x_buffer from rank r
             {
                 size_t num_bytes_x = static_cast<size_t>(slots_r) *
                         static_cast<size_t>(std::max<int64_t>(1, n_local_r + total_recv_r)) *
-                        max_f_r * sizeof(float);
+                        static_cast<size_t>(alloc_row_bytes_r);
                 size_t padded_size_x =
                         ((num_bytes_x + granularity - 1) / granularity) * granularity;
 
@@ -527,7 +603,7 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
                 }
                 size_t num_bytes_grad = static_cast<size_t>(slots_r) *
                         static_cast<size_t>(std::max<int64_t>(1, total_send_r)) *
-                        max_f_r * sizeof(float);
+                        static_cast<size_t>(alloc_row_bytes_r);
                 size_t padded_size_grad =
                         ((num_bytes_grad + granularity - 1) / granularity) * granularity;
 
@@ -594,8 +670,9 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         }
     }
 
-    // Build forward push targets (with 2-slot stride on remote rank)
+    // Build forward push targets (with 2-slot byte stride on remote rank)
     std::vector<PushTarget> fwd_targets_host(world_size_);
+    uintptr_t fwd_align_bits = 0;
     for (int64_t r = 0; r < world_size_; ++r) {
         if (r == rank_) {
             fwd_targets_host[r] = { nullptr, 0, 0, so[r], 0 };
@@ -606,17 +683,22 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
         int64_t n_local_r = all_num_local[r];
         int64_t total_recv_r = aro[r * (world_size_ + 1) + world_size_];
         int64_t x_rows_per_slot_r = std::max<int64_t>(1, n_local_r + total_recv_r);
-        int64_t slot_stride_r = (all_slots[r] > 1) ? (x_rows_per_slot_r * all_max_f[r]) : 0;
+        int64_t slot_stride_bytes_r =
+                (all_slots[r] > 1) ? (x_rows_per_slot_r * all_alloc_row_bytes[r]) : 0;
 
-        fwd_targets_host[r].remote_ptr = static_cast<float *>(opened_x_ptrs_[r]);
-        fwd_targets_host[r].slot_stride = slot_stride_r;
+        fwd_targets_host[r].remote_ptr = opened_x_ptrs_[r];
+        fwd_targets_host[r].slot_stride_bytes = slot_stride_bytes_r;
         fwd_targets_host[r].remote_offset = n_local_r + recv_offset_on_r_from_us;
         fwd_targets_host[r].send_start = so[r];
         fwd_targets_host[r].send_count = so[r + 1] - so[r];
+
+        fwd_align_bits |= reinterpret_cast<uintptr_t>(fwd_targets_host[r].remote_ptr) |
+                          static_cast<uintptr_t>(fwd_targets_host[r].slot_stride_bytes);
     }
 
-    // Build backward push targets (with 2-slot stride on remote rank)
+    // Build backward push targets (with 2-slot byte stride on remote rank)
     std::vector<PushTarget> bwd_targets_host(world_size_);
+    uintptr_t bwd_align_bits = 0;
     for (int64_t r = 0; r < world_size_; ++r) {
         if (r == rank_) {
             bwd_targets_host[r] = { nullptr, 0, 0, ro[r], 0 };
@@ -633,14 +715,21 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
             total_send_r += count_r_to_j;
         }
         int64_t grad_rows_per_slot_r = std::max<int64_t>(1, total_send_r);
-        int64_t slot_stride_r = (all_slots[r] > 1) ? (grad_rows_per_slot_r * all_max_f[r]) : 0;
+        int64_t slot_stride_bytes_r =
+                (all_slots[r] > 1) ? (grad_rows_per_slot_r * all_alloc_row_bytes[r]) : 0;
 
-        bwd_targets_host[r].remote_ptr = static_cast<float *>(opened_grad_ptrs_[r]);
-        bwd_targets_host[r].slot_stride = slot_stride_r;
+        bwd_targets_host[r].remote_ptr = opened_grad_ptrs_[r];
+        bwd_targets_host[r].slot_stride_bytes = slot_stride_bytes_r;
         bwd_targets_host[r].remote_offset = offset_in_peer_grad;
         bwd_targets_host[r].send_start = ro[r];
         bwd_targets_host[r].send_count = ro[r + 1] - ro[r];
+
+        bwd_align_bits |= reinterpret_cast<uintptr_t>(bwd_targets_host[r].remote_ptr) |
+                          static_cast<uintptr_t>(bwd_targets_host[r].slot_stride_bytes);
     }
+
+    fwd_target_align_bits_ = fwd_align_bits;
+    bwd_target_align_bits_ = bwd_align_bits;
 
     auto device = torch::Device(torch::kCUDA, device_id_);
     auto byte_opts = torch::TensorOptions().dtype(torch::kUInt8).device(device);
@@ -664,8 +753,7 @@ void IPCExchanger::connect(const std::vector<std::vector<uint8_t>> &all_rank_met
     }
 
     if (total_send_ > 0) {
-        auto buf_opts = torch::TensorOptions().dtype(torch::kFloat).device(device);
-        staging_buffer_ = torch::empty({ total_send_, max_feature_dim_ }, buf_opts);
+        staging_buffer_ = torch::empty({ total_send_, allocated_row_bytes_ }, byte_opts);
     }
 
     ce_fwd_targets_ = fwd_targets_host;
@@ -691,9 +779,23 @@ void IPCExchanger::setup(torch::Tensor x_buffer, torch::Tensor grad_recv_buffer,
     if (is_setup_)
         teardown();
 
+    TORCH_CHECK(x_buffer.is_cuda() && x_buffer.is_contiguous(),
+                "x_buffer must be a contiguous CUDA tensor");
+    TORCH_CHECK(grad_recv_buffer.is_cuda() && grad_recv_buffer.is_contiguous(),
+                "grad_recv_buffer must be a contiguous CUDA tensor");
+    TORCH_CHECK(x_buffer.scalar_type() == grad_recv_buffer.scalar_type(),
+                "x_buffer and grad_recv_buffer must have matching dtypes, got ",
+                x_buffer.scalar_type(), " and ", grad_recv_buffer.scalar_type());
+    int64_t elem_size = static_cast<int64_t>(x_buffer.element_size());
+    TORCH_CHECK(is_supported_elem_size(elem_size),
+                "Unsupported element size for IPCExchanger::setup: ", elem_size, " bytes");
+    TORCH_CHECK(feature_dim > 0, "feature_dim must be positive, got ", feature_dim);
+
     rank_ = rank;
     world_size_ = world_size;
     max_feature_dim_ = feature_dim;
+    max_row_bytes_ = feature_dim * elem_size;
+    allocated_row_bytes_ = max_row_bytes_;
     num_local_ = num_local;
     num_slots_ = 1;
 
@@ -745,7 +847,7 @@ void IPCExchanger::setup(torch::Tensor x_buffer, torch::Tensor grad_recv_buffer,
                 int64_t total_recv_r = aro[r * (world_size + 1) + world_size];
                 size_t num_bytes_x =
                         static_cast<size_t>(std::max<int64_t>(1, n_local_r + total_recv_r)) *
-                        max_feature_dim_ * sizeof(float);
+                        static_cast<size_t>(max_row_bytes_);
                 size_t padded_size_x =
                         ((num_bytes_x + granularity - 1) / granularity) * granularity;
 
@@ -785,7 +887,7 @@ void IPCExchanger::setup(torch::Tensor x_buffer, torch::Tensor grad_recv_buffer,
                     total_send_r += count_r_to_j;
                 }
                 size_t num_bytes_grad = static_cast<size_t>(std::max<int64_t>(1, total_send_r)) *
-                        max_feature_dim_ * sizeof(float);
+                        static_cast<size_t>(max_row_bytes_);
                 size_t padded_size_grad =
                         ((num_bytes_grad + granularity - 1) / granularity) * granularity;
 
@@ -853,6 +955,7 @@ void IPCExchanger::setup(torch::Tensor x_buffer, torch::Tensor grad_recv_buffer,
     }
 
     std::vector<PushTarget> fwd_targets_host(world_size);
+    uintptr_t fwd_align_bits = 0;
     for (int64_t r = 0; r < world_size; ++r) {
         if (r == rank) {
             fwd_targets_host[r] = { nullptr, 0, 0, so[r], 0 };
@@ -862,14 +965,17 @@ void IPCExchanger::setup(torch::Tensor x_buffer, torch::Tensor grad_recv_buffer,
         int64_t recv_offset_on_r_from_us = aro[r * (world_size + 1) + rank];
         int64_t n_local_r = anl[r];
 
-        fwd_targets_host[r].remote_ptr = static_cast<float *>(opened_x_ptrs_[r]);
-        fwd_targets_host[r].slot_stride = 0;
+        fwd_targets_host[r].remote_ptr = opened_x_ptrs_[r];
+        fwd_targets_host[r].slot_stride_bytes = 0;
         fwd_targets_host[r].remote_offset = n_local_r + recv_offset_on_r_from_us;
         fwd_targets_host[r].send_start = so[r];
         fwd_targets_host[r].send_count = so[r + 1] - so[r];
+
+        fwd_align_bits |= reinterpret_cast<uintptr_t>(fwd_targets_host[r].remote_ptr);
     }
 
     std::vector<PushTarget> bwd_targets_host(world_size);
+    uintptr_t bwd_align_bits = 0;
     for (int64_t r = 0; r < world_size; ++r) {
         if (r == rank) {
             bwd_targets_host[r] = { nullptr, 0, 0, ro[r], 0 };
@@ -883,12 +989,17 @@ void IPCExchanger::setup(torch::Tensor x_buffer, torch::Tensor grad_recv_buffer,
             offset_in_peer_grad += count_r_to_j;
         }
 
-        bwd_targets_host[r].remote_ptr = static_cast<float *>(opened_grad_ptrs_[r]);
-        bwd_targets_host[r].slot_stride = 0;
+        bwd_targets_host[r].remote_ptr = opened_grad_ptrs_[r];
+        bwd_targets_host[r].slot_stride_bytes = 0;
         bwd_targets_host[r].remote_offset = offset_in_peer_grad;
         bwd_targets_host[r].send_start = ro[r];
         bwd_targets_host[r].send_count = ro[r + 1] - ro[r];
+
+        bwd_align_bits |= reinterpret_cast<uintptr_t>(bwd_targets_host[r].remote_ptr);
     }
+
+    fwd_target_align_bits_ = fwd_align_bits;
+    bwd_target_align_bits_ = bwd_align_bits;
 
     auto device = x_buffer.device();
     auto byte_opts = torch::TensorOptions().dtype(torch::kUInt8).device(device);
@@ -912,8 +1023,7 @@ void IPCExchanger::setup(torch::Tensor x_buffer, torch::Tensor grad_recv_buffer,
     }
 
     if (total_send_ > 0) {
-        auto buf_opts = torch::TensorOptions().dtype(torch::kFloat).device(device);
-        staging_buffer_ = torch::empty({ total_send_, max_feature_dim_ }, buf_opts);
+        staging_buffer_ = torch::empty({ total_send_, allocated_row_bytes_ }, byte_opts);
     }
 
     ce_fwd_targets_ = fwd_targets_host;
@@ -931,15 +1041,22 @@ void IPCExchanger::launch_forward_impl(torch::Tensor x_slot_view, int64_t featur
     TORCH_CHECK(is_setup_, "IPCExchanger::push_forward: not set up");
     TORCH_CHECK(x_slot_view.is_cuda() && x_slot_view.is_contiguous(),
                 "x_buffer must be contiguous CUDA tensor");
-    TORCH_CHECK(feature_dim > 0 && feature_dim <= max_feature_dim_,
-                "feature_dim (", feature_dim, ") must be in [1, ", max_feature_dim_, "]");
+    TORCH_CHECK(!x_slot_view.is_quantized() && x_slot_view.layout() == torch::kStrided,
+                "x_buffer must be a strided non-quantized tensor");
+    int64_t elem_size = static_cast<int64_t>(x_slot_view.element_size());
+    TORCH_CHECK(is_supported_elem_size(elem_size),
+                "Unsupported element size for push_forward: ", elem_size, " bytes");
+    int64_t row_bytes = feature_dim * elem_size;
+    TORCH_CHECK(feature_dim > 0 && row_bytes <= max_row_bytes_,
+                "row_bytes (", row_bytes, ") must be in [1, ", max_row_bytes_, "]");
 
     if (total_send_ == 0)
         return;
 
     if (ce_threshold_bytes <= 0) {
         launch_gather_and_push(x_slot_view, send_offsets_, send_local_indices_, fwd_targets_,
-                               total_send_, feature_dim, world_size_, slot, stream);
+                               total_send_, row_bytes, world_size_, slot, fwd_target_align_bits_,
+                               stream);
         return;
     }
 
@@ -947,7 +1064,7 @@ void IPCExchanger::launch_forward_impl(torch::Tensor x_slot_view, int64_t featur
     for (int64_t r = 0; r < world_size_; ++r) {
         if (r == rank_)
             continue;
-        int64_t bytes = ce_fwd_targets_[r].send_count * feature_dim * sizeof(float);
+        int64_t bytes = ce_fwd_targets_[r].send_count * row_bytes;
         if (bytes >= ce_threshold_bytes) {
             use_ce = true;
             break;
@@ -956,12 +1073,13 @@ void IPCExchanger::launch_forward_impl(torch::Tensor x_slot_view, int64_t featur
 
     if (!use_ce) {
         launch_gather_and_push(x_slot_view, send_offsets_, send_local_indices_, fwd_targets_,
-                               total_send_, feature_dim, world_size_, slot, stream);
+                               total_send_, row_bytes, world_size_, slot, fwd_target_align_bits_,
+                               stream);
         return;
     }
 
     launch_gather_to_staging(x_slot_view, send_local_indices_, staging_buffer_, total_send_,
-                             feature_dim, stream);
+                             row_bytes, stream);
 
     for (int64_t r = 0; r < world_size_; ++r) {
         if (r == rank_)
@@ -971,11 +1089,15 @@ void IPCExchanger::launch_forward_impl(torch::Tensor x_slot_view, int64_t featur
         if (tgt.send_count == 0)
             continue;
 
-        int64_t bytes = tgt.send_count * feature_dim * sizeof(float);
-        float *src = staging_buffer_.data_ptr<float>() + tgt.send_start * feature_dim;
-        float *dst = (tgt.remote_ptr + slot * tgt.slot_stride) + tgt.remote_offset * feature_dim;
+        int64_t bytes = tgt.send_count * row_bytes;
+        uint8_t *src = static_cast<uint8_t *>(staging_buffer_.data_ptr()) +
+                       tgt.send_start * row_bytes;
+        uint8_t *dst = (static_cast<uint8_t *>(tgt.remote_ptr) + slot * tgt.slot_stride_bytes) +
+                       tgt.remote_offset * row_bytes;
 
-        cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream);
+        auto err = cudaMemcpyAsync(dst, src, bytes, cudaMemcpyDefault, stream);
+        TORCH_CHECK(err == cudaSuccess, "cudaMemcpyAsync (CE forward) for rank ", r,
+                    " failed: ", cudaGetErrorString(err));
     }
 }
 
@@ -993,11 +1115,18 @@ void IPCExchanger::push_backward_slot(torch::Tensor grad_output, int64_t feature
     TORCH_CHECK(is_setup_, "IPCExchanger::push_backward: not set up");
     TORCH_CHECK(grad_output.is_cuda() && grad_output.is_contiguous(),
                 "grad tensor must be contiguous CUDA tensor");
-    TORCH_CHECK(feature_dim > 0 && feature_dim <= max_feature_dim_,
-                "feature_dim (", feature_dim, ") must be in [1, ", max_feature_dim_, "]");
+    TORCH_CHECK(!grad_output.is_quantized() && grad_output.layout() == torch::kStrided,
+                "grad tensor must be a strided non-quantized tensor");
+    int64_t elem_size = static_cast<int64_t>(grad_output.element_size());
+    TORCH_CHECK(is_supported_elem_size(elem_size),
+                "Unsupported element size for push_backward: ", elem_size, " bytes");
+    int64_t row_bytes = feature_dim * elem_size;
+    TORCH_CHECK(feature_dim > 0 && row_bytes <= max_row_bytes_,
+                "row_bytes (", row_bytes, ") must be in [1, ", max_row_bytes_, "]");
 
     launch_gather_ghost_grad_and_push(grad_output, recv_offsets_, bwd_targets_, num_local_,
-                                      total_recv_, feature_dim, world_size_, slot, stream);
+                                      total_recv_, row_bytes, world_size_, slot,
+                                      bwd_target_align_bits_, stream);
     record_push_complete(stream);
     wait_for_pushes(stream);
 }
@@ -1014,9 +1143,18 @@ void IPCExchanger::push_backward(torch::Tensor grad_at_ghost, cudaStream_t strea
     TORCH_CHECK(is_setup_, "IPCExchanger::push_backward: not set up");
     TORCH_CHECK(grad_at_ghost.is_cuda() && grad_at_ghost.is_contiguous(),
                 "grad tensor must be contiguous CUDA tensor");
+    TORCH_CHECK(!grad_at_ghost.is_quantized() && grad_at_ghost.layout() == torch::kStrided,
+                "grad tensor must be a strided non-quantized tensor");
+    int64_t elem_size = static_cast<int64_t>(grad_at_ghost.element_size());
+    TORCH_CHECK(is_supported_elem_size(elem_size),
+                "Unsupported element size for push_backward: ", elem_size, " bytes");
     int64_t f = grad_at_ghost.dim() >= 2 ? grad_at_ghost.size(1) : max_feature_dim_;
+    int64_t row_bytes = f * elem_size;
+    TORCH_CHECK(f > 0 && row_bytes <= max_row_bytes_,
+                "row_bytes (", row_bytes, ") must be in [1, ", max_row_bytes_, "]");
     launch_gather_ghost_grad_and_push(grad_at_ghost, recv_offsets_, bwd_targets_, num_local_,
-                                      total_recv_, f, world_size_, 0, stream);
+                                      total_recv_, row_bytes, world_size_, 0,
+                                      bwd_target_align_bits_, stream);
 }
 
 // --- IPC / Fabric push synchronization (generation counter) ---
@@ -1377,6 +1515,10 @@ void IPCExchanger::teardown()
 
     is_setup_ = false;
     use_fabric_ = false;
+    fwd_target_align_bits_ = 0;
+    bwd_target_align_bits_ = 0;
+    max_row_bytes_ = 0;
+    allocated_row_bytes_ = 0;
 }
 
 } // namespace dynamis_model
