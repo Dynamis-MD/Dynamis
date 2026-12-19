@@ -203,25 +203,25 @@ def test_rejects_non_contiguous():
         push_buffer_create(inp, buf, locs)
 
 
-# Rejects input tensor with wrong datatype
+# Rejects mismatched input/buffer datatypes
 # Should raise RuntimeError from TORCH_CHECK macro
 def test_rejects_wrong_input_dtype():
     inp = torch.randn(4, 3, dtype=torch.float64, device="cuda")
     buf = torch.zeros(2, 3, dtype=torch.float32, device="cuda")
     locs = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
 
-    with pytest.raises(RuntimeError, match="input datatype must be float32"):
+    with pytest.raises(RuntimeError, match="input and buffer must have the same datatype"):
         push_buffer_create(inp, buf, locs)
 
 
-# Rejects buffer tensor with wrong datatype
+# Rejects mismatched buffer/input datatypes
 # Should raise RuntimeError from TORCH_CHECK macro
 def test_rejects_wrong_buffer_dtype():
     inp = torch.randn(4, 3, dtype=torch.float32, device="cuda")
     buf = torch.zeros(2, 3, dtype=torch.float64, device="cuda")
     locs = torch.tensor([0, 1], dtype=torch.int64, device="cuda")
 
-    with pytest.raises(RuntimeError, match="buffer datatype must be float32"):
+    with pytest.raises(RuntimeError, match="input and buffer must have the same datatype"):
         push_buffer_create(inp, buf, locs)
 
 
@@ -233,6 +233,16 @@ def test_rejects_wrong_locs_dtype():
     locs = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
 
     with pytest.raises(RuntimeError, match="input must be a CUDA tensor"):
+        push_buffer_create(inp, buf, locs)
+
+
+# Rejects CUDA locs tensor with wrong datatype (int32 instead of int64)
+def test_rejects_wrong_locs_dtype_cuda():
+    inp = torch.randn(4, 3, dtype=torch.float32, device="cuda")
+    buf = torch.zeros(2, 3, dtype=torch.float32, device="cuda")
+    locs = torch.tensor([0, 1], dtype=torch.int32, device="cuda")
+
+    with pytest.raises(RuntimeError, match="input_locs datatype must be int64"):
         push_buffer_create(inp, buf, locs)
 
 
@@ -291,3 +301,127 @@ def test_rejects_shape_mismatch_features():
         RuntimeError, match="input and buffer must have same number of columns"
     ):
         push_buffer_create(inp, buf, locs)
+
+
+# ---------------------------------------------------------------------------
+# Multi-dtype gather tests
+# ---------------------------------------------------------------------------
+
+_SUPPORTED_DTYPES = [
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+    torch.int64,
+    torch.int32,
+    torch.int16,
+    torch.int8,
+    torch.uint8,
+    torch.bool,
+    torch.complex64,
+    torch.complex128,
+]
+for _fp8_name in ("float8_e4m3fn", "float8_e5m2"):
+    if hasattr(torch, _fp8_name):
+        _SUPPORTED_DTYPES.append(getattr(torch, _fp8_name))
+
+
+def _make_random_tensor(rows: int, cols: int, dtype: torch.dtype, device: str) -> torch.Tensor:
+    if dtype in (torch.float16, torch.bfloat16, torch.float32, torch.float64):
+        return torch.randn(rows, cols, dtype=dtype, device=device)
+    if dtype in (torch.complex64, torch.complex128):
+        return torch.randn(rows, cols, dtype=dtype, device=device)
+    if dtype == torch.bool:
+        return torch.randint(0, 2, (rows, cols), dtype=torch.uint8, device=device).bool()
+    if dtype == torch.uint8:
+        return torch.randint(0, 256, (rows, cols), dtype=torch.uint8, device=device)
+    if dtype == torch.int8:
+        return torch.randint(-128, 128, (rows, cols), dtype=torch.int8, device=device)
+    if dtype == torch.int16:
+        return torch.randint(-32768, 32767, (rows, cols), dtype=torch.int16, device=device)
+    if dtype == torch.int32:
+        return torch.randint(-1_000_000, 1_000_000, (rows, cols), dtype=torch.int32, device=device)
+    if dtype == torch.int64:
+        return torch.randint(
+            -(1 << 50), 1 << 50, (rows, cols), dtype=torch.int64, device=device
+        )
+    # float8_* types
+    return torch.randn(rows, cols, dtype=torch.float32, device=device).to(dtype)
+
+
+def _assert_bit_equal(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.dtype == expected.dtype
+    assert actual.shape == expected.shape
+    assert torch.equal(
+        actual.contiguous().view(torch.uint8),
+        expected.contiguous().view(torch.uint8),
+    )
+
+
+@pytest.mark.parametrize("dtype", _SUPPORTED_DTYPES)
+@pytest.mark.parametrize("feature_dim", [1, 3, 4, 5, 8, 10, 16, 64])
+def test_gather_multi_dtype(dtype, feature_dim):
+    torch.manual_seed(0)
+    N = 100
+    num_indices = 50
+
+    inp = _make_random_tensor(N, feature_dim, dtype, "cuda")
+    buf = torch.zeros(num_indices, feature_dim, dtype=dtype, device="cuda")
+    locs = torch.randint(0, N, (num_indices,), dtype=torch.int64, device="cuda")
+
+    result = push_buffer_create(inp, buf, locs)
+    expected = inp[locs]
+
+    _assert_bit_equal(buf, expected)
+    _assert_bit_equal(result, expected)
+
+
+def test_exact_bit_preservation_fp64_and_int64():
+    N, F = 64, 16
+    num_indices = 32
+    locs = torch.arange(0, N, 2, dtype=torch.int64, device="cuda")
+
+    # float64 values indistinguishable after float32 rounding
+    base_f64 = torch.arange(N * F, dtype=torch.float64, device="cuda").reshape(N, F)
+    inp_f64 = 1.0 + base_f64 * 1e-12
+    buf_f64 = torch.zeros(num_indices, F, dtype=torch.float64, device="cuda")
+    res_f64 = push_buffer_create(inp_f64, buf_f64, locs)
+    _assert_bit_equal(res_f64, inp_f64[locs])
+
+    # int64 values beyond float32 exact integer range (2^24)
+    inp_i64 = (1 << 40) + torch.arange(N * F, dtype=torch.int64, device="cuda").reshape(N, F)
+    buf_i64 = torch.zeros(num_indices, F, dtype=torch.int64, device="cuda")
+    res_i64 = push_buffer_create(inp_i64, buf_i64, locs)
+    _assert_bit_equal(res_i64, inp_i64[locs])
+
+
+@pytest.mark.parametrize("dtype", [torch.int8, torch.float16, torch.float32])
+def test_gather_unaligned_slices(dtype):
+    torch.manual_seed(7)
+    N, F = 32, 3
+    num_indices = 16
+
+    full_inp = _make_random_tensor(N + 1, F, dtype, "cuda")
+    full_buf = torch.zeros(num_indices + 1, F, dtype=dtype, device="cuda")
+    inp = full_inp[1:]  # Intentionally offset from 16-byte allocation base
+    buf = full_buf[1:]
+    locs = torch.randint(0, N, (num_indices,), dtype=torch.int64, device="cuda")
+
+    result = push_buffer_create(inp, buf, locs)
+    expected = inp[locs]
+    _assert_bit_equal(buf, expected)
+    _assert_bit_equal(result, expected)
+
+
+def test_empty_feature_dim():
+    N, F = 16, 0
+    num_indices = 8
+
+    inp = torch.empty(N, F, dtype=torch.bfloat16, device="cuda")
+    buf = torch.empty(num_indices, F, dtype=torch.bfloat16, device="cuda")
+    locs = torch.randint(0, N, (num_indices,), dtype=torch.int64, device="cuda")
+
+    result = push_buffer_create(inp, buf, locs)
+    assert result.shape == (num_indices, F)
+    assert result.dtype == torch.bfloat16
+    assert result.data_ptr() == buf.data_ptr()
