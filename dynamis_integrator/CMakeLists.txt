@@ -5,8 +5,20 @@ project(
     VERSION 0.1.0
     DESCRIPTION "A distributed state management library for neural network potentials"
     HOMEPAGE_URL "https://github.com/Dynamis-MD/Dynamis"
-    LANGUAGES CXX CUDA
+    LANGUAGES CXX
 )
+
+# The CUDA kernels are optional: without a CUDA compiler, skip building
+# dynamis_integrator_impl and _backend.py falls back to the Triton kernels.
+include(CheckLanguage)
+check_language(CUDA)
+if(NOT CMAKE_CUDA_COMPILER)
+    message(WARNING
+        "No CUDA compiler found: skipping the CUDA integrator kernels. "
+        "dynamis_integrator will use the Triton kernels instead.")
+    return()
+endif()
+enable_language(CUDA)
 
 # No DYNAMIS_TIMING option here: it's inherited from dynamis_state's build via
 # timing_config.hpp, so this project can't silently disagree with it.
@@ -40,18 +52,22 @@ endif ()
 # dynamis_state discovery
 # ---------------------------------------------------------------------------
 # Ask Python where dynamis_state is installed, so this works for a normal
-# install, an editable install, or an isolated build env alike.
+# install, an editable install, or an isolated build env alike. An editable
+# install spans several directories (the source tree plus the site-packages
+# dir holding include/ and the .so files, which may be the user site under
+# ~/.local), so take every one of them as a CMake list.
 execute_process(
     COMMAND "${Python_EXECUTABLE}" -c
-        "import importlib.util, os; s = importlib.util.find_spec('dynamis_state'); print(os.path.dirname(s.origin) if s and s.origin else '')"
-    OUTPUT_VARIABLE DYNAMIS_STATE_PACKAGE_DIR
+        "import importlib.util; s = importlib.util.find_spec('dynamis_state'); print(';'.join(s.submodule_search_locations) if s else '')"
+    OUTPUT_VARIABLE DYNAMIS_STATE_PACKAGE_DIRS
     OUTPUT_STRIP_TRAILING_WHITESPACE
 )
+list(TRANSFORM DYNAMIS_STATE_PACKAGE_DIRS APPEND "/include" OUTPUT_VARIABLE _dynamis_state_include_hints)
 
 find_path(DYNAMIS_STATE_INCLUDE_DIR
     NAMES dynamis_state/timing_config.hpp
     HINTS
-        "${DYNAMIS_STATE_PACKAGE_DIR}/include"
+        ${_dynamis_state_include_hints}
         "${Python_SITEARCH}/dynamis_state/include"
         "${Python_SITELIB}/dynamis_state/include"
     NO_DEFAULT_PATH
@@ -79,7 +95,7 @@ if(DYNAMIS_STATE_TIMING_ENABLED)
     find_library(DYNAMIS_STATE_TIMING_LIBRARY
         NAMES dynamis_state_timing
         HINTS
-            "${DYNAMIS_STATE_PACKAGE_DIR}"
+            ${DYNAMIS_STATE_PACKAGE_DIRS}
             "${Python_SITEARCH}/dynamis_state"
             "${Python_SITELIB}/dynamis_state"
         NO_DEFAULT_PATH
