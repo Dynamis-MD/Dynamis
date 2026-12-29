@@ -128,6 +128,74 @@ def _all_reduce_degrees(
     return full
 
 
+def rank_edge_weights(
+    pos: torch.Tensor,
+    cell: torch.Tensor,
+    pbc: torch.Tensor,
+    cutoff: float,
+    rank: int,
+    world_size: int,
+    max_num_neighbors: int = 0,
+    enforce_max_strictly: bool = False,
+    count_sources: bool = False,
+    cell_size: Optional[float] = None,
+) -> torch.Tensor:
+    """Steps 2-3 for one rank: [N] int32 edge counts at ``cutoff`` from the targets in this
+    rank's cell block (0 elsewhere); summed over the ranks, the counts on the global graph.
+
+    The blocks are cut in fractional coordinates (any cell, ``pos`` need not be wrapped).
+    count_sources adds the source degree of the same edges (a graph truncated per target is
+    not symmetric); the block's edges are then built instead of only counted.
+    """
+    pos = pos.to(torch.float32)
+    cell = cell.to(device=pos.device, dtype=torch.float32).reshape(3, 3)
+    pbc = pbc.to(pos.device)
+    k, strict = int(max_num_neighbors), bool(enforce_max_strictly)
+    counts = torch.zeros(pos.shape[0], dtype=torch.int32, device=pos.device)
+
+    lengths = torch.linalg.vector_norm(cell, dim=1)
+    frac = pos @ torch.linalg.inv(cell)
+    targets = _cell_block_partition(
+        (frac - frac.floor()) * lengths, lengths, cell_size or cutoff, rank, world_size
+    )
+    if targets.numel() == 0:
+        return counts
+    if count_sources:
+        edges = _impl.radius_graph_pbc_ex(pos, cell, pbc, cutoff, k, strict, targets)[0]
+        ones = torch.ones(edges.shape[1], dtype=torch.int32, device=pos.device)
+        counts.scatter_add_(0, edges[1], ones).scatter_add_(0, edges[0], ones)
+    else:
+        degrees = _impl.radius_graph_pbc_counts_ex(pos, cell, pbc, cutoff, targets, k, strict)
+        counts.scatter_(0, targets, degrees.to(torch.int32))
+    return counts
+
+
+def edge_weights(
+    pos: torch.Tensor,
+    cell: torch.Tensor,
+    pbc: torch.Tensor,
+    cutoff: float,
+    env: _impl.DistEnvironment,
+    max_num_neighbors: int = 0,
+    enforce_max_strictly: bool = False,
+    count_sources: bool = False,
+    cell_size: Optional[float] = None,
+    process_group=None,
+) -> torch.Tensor:
+    """Steps 2-4: [N] int32 edge counts of the global graph at ``cutoff``, the same on every
+    rank (one all_reduce; every rank passes the same positions). Without a process group
+    one process counts every target."""
+    reduce = int(env.world_size) > 1 and dist.is_available() and dist.is_initialized()
+    rank, world_size = (int(env.global_rank), int(env.world_size)) if reduce else (0, 1)
+    counts = rank_edge_weights(
+        pos, cell, pbc, cutoff, rank, world_size,
+        max_num_neighbors, enforce_max_strictly, count_sources, cell_size,
+    )
+    if reduce:
+        dist.all_reduce(counts, op=dist.ReduceOp.SUM, group=process_group)
+    return counts
+
+
 def _compute_sfc_weighted_partition(
     pos: torch.Tensor,
     full_degrees: torch.Tensor,
@@ -345,41 +413,15 @@ class DistGraphBuilder:
         N = pos.shape[0]
         pbc = self.pbc.to(device)
         cell = self.cell.to(device).to(pos.dtype)
-        L_vec = self._L_vec.to(device)
 
         # 1. PBC wrap
         pos_w = self._pbc_wrap(pos)
 
-        # 2. Cell-block partition
-        my_target_atoms = _cell_block_partition(
-            pos_w,
-            L_vec,
-            self.partition_cell_size,
-            R,
-            W,
-        )
-
-        # 3. Local r-degrees (count-only kernel; full pos as source), capped like the
-        #    output edges so the SFC weights match the work
-        if my_target_atoms.numel() > 0:
-            degrees_local = _impl.radius_graph_pbc_counts_ex(
-                pos_w,
-                cell,
-                pbc,
-                self.cutoff,
-                my_target_atoms,
-                self.max_num_neighbors,
-                self.enforce_max_strictly,
-            )
-        else:
-            degrees_local = torch.empty(0, dtype=torch.int32, device=device)
-
-        # 4. all_reduce(degrees)
-        full_degrees = _all_reduce_degrees(
-            degrees_local,
-            my_target_atoms,
-            N,
-            group=self.process_group,
+        # 2-4. r-degrees of every atom (each rank counts its cell block, then all_reduce),
+        #       capped like the output edges so the SFC weights match the work
+        full_degrees = edge_weights(
+            pos_w, cell, pbc, self.cutoff, env, self.max_num_neighbors, self.enforce_max_strictly,
+            cell_size=self.partition_cell_size, process_group=self.process_group,
         )
 
         # 5. SFC weighted partition

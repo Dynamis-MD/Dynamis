@@ -11,11 +11,8 @@ from dynamis_state import (
     TimerClass,
     Where,
 )
-from dynamis_state.dynamis_state_impl import (
-    radius_graph_pbc_counts_ex,
-    radius_graph_pbc_ex,
-    write_drift_flag,
-)
+from dynamis_state.dist_graph_builder import edge_weights
+from dynamis_state.dynamis_state_impl import write_drift_flag
 import torch
 import torch.distributed as dist
 from typing import Union, Literal, Optional
@@ -29,39 +26,6 @@ DRIFT_BREACH = 2  # this step's graph was built past the displacement guarantee.
 ABSTRACT_PARTITIONERS = Union[
     SFCPartitioner, SimpleSpatialPartitioner, KDTreePartitioner
 ]
-
-
-def partial_edge_weights(
-    positions: torch.Tensor, sim_config: SimulationConfig, rank: int, world_size: int
-) -> torch.Tensor:
-    """Per-atom edge counts at the model cutoff contributed by the targets in slice
-    ``rank`` of ``world_size``; summed over all slices they equal the weights of the
-    partitioners' auto-weighted overload: dst degree, plus src degree when the graph
-    is truncated per target (a model then does work on both edge ends). With k = 0
-    no edges are written at all."""
-    pos = positions.to(torch.float32)
-    n = pos.shape[0]
-    device = pos.device
-    cell = sim_config.cell.to(device=device, dtype=torch.float32)
-    pbc = sim_config.pbc.to(device)
-    cutoff = float(sim_config.cutoff)
-    k = int(sim_config.max_num_neighbors)
-
-    counts = torch.zeros(n, dtype=torch.long, device=device)
-    targets = torch.arange(n * rank // world_size, n * (rank + 1) // world_size, device=device)
-    if targets.numel() == 0:
-        return counts
-    if k > 0:
-        edge_index = radius_graph_pbc_ex(
-            pos, cell, pbc, cutoff, k, bool(sim_config.enforce_max_strictly), targets, None
-        )[0]
-        ones = torch.ones_like(edge_index[1])
-        counts.scatter_add_(0, edge_index[1], ones)
-        counts.scatter_add_(0, edge_index[0], ones)
-    else:
-        deg = radius_graph_pbc_counts_ex(pos, cell, pbc, cutoff, targets, 0, False)
-        counts[targets] = deg.to(torch.long)
-    return counts
 
 
 class SimState:
@@ -149,17 +113,24 @@ class SimState:
     def _edge_weights(
         self, molecular_system: MolecularInfo, sim_config: SimulationConfig
     ) -> torch.Tensor:
-        # Each rank counts a 1/W slice of the targets and the counts are summed, so
-        # no rank builds the global graph.
-        reduce = self.world_size > 1 and dist.is_available() and dist.is_initialized()
-        w, r = (self.world_size, self.global_rank) if reduce else (1, 0)
+        # The weights of the partitioners' auto-weighted overload: target degree, plus source
+        # degree when the graph is truncated per target. Every rank counts its share of the
+        # targets (DistGraphBuilder's refresh), so no rank builds the global graph.
+        k = int(sim_config.max_num_neighbors)
         t = Timer()
         t.start("edge_weights", TimerClass.Compute, Where.Device)
-        counts = partial_edge_weights(molecular_system.atom_positions, sim_config, r, w)
-        if reduce:
-            dist.all_reduce(counts)
+        counts = edge_weights(
+            molecular_system.atom_positions,
+            sim_config.cell,
+            sim_config.pbc,
+            float(sim_config.cutoff),
+            self.dist_env_obj,
+            k,
+            bool(sim_config.enforce_max_strictly),
+            count_sources=k > 0,
+        )
         t.stop()
-        return counts
+        return counts.to(torch.long)
 
     def setup_mass_and_forces(self, partition_info, molecular_system):
         local_molecular_info = MolecularInfo()
