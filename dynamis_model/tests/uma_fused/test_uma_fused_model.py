@@ -1,5 +1,6 @@
-"""UMAModel(fused=True, fused_graph=True) (the default fused path: cap mode + whole-call CUDA graph) vs the stock
-model on the CH4 2k structure: energy / forces within tolerance on three configurations (the neighbour list changes
+"""UMAModel(fused=True, fused_graph=True) (the default fused path: cap mode + whole-call CUDA graph; with the compiled
+backbone and with the lean one, compile=False) vs the stock model on the CH4 2k structure: energy / forces within
+tolerance on three configurations (the neighbour list changes
 between them), bitwise-repeatable calls, and the first configuration reproduced bitwise after the list changed twice.
 
 Needs uma-s-1p2 (HF cache), an sm_100 GPU and experiments/exp_datasets/baselines/ch4_2k_splited.xyz
@@ -29,7 +30,11 @@ def _port():
         return s.getsockname()[1]
 
 
-def test_fused_vs_stock_topology_changes_and_repeatability():
+@pytest.mark.parametrize("compile_fused", [True, False], ids=["compiled", "lean"])
+def test_fused_vs_stock_topology_changes_and_repeatability(compile_fused):
+    """compile_fused=False: the lean path (uma_fused/lean_backbone: explicit per-layer Functions, no torch.compile)"""
+    import dataclasses
+
     from ase.io import read
     from dynamis import Simulator, SimulatorConfig
     from dynamis_integrator import Verlet
@@ -43,7 +48,8 @@ def test_fused_vs_stock_topology_changes_and_repeatability():
     tde = TorchDistEnv(is_distributed=True, rank=0, world_size=1, init_method=f"tcp://127.0.0.1:{_port()}")
     try:
         stock = UMAModel("uma-s-1p2", dataset="omol", device="cuda", inference_settings=settings)
-        fused = UMAModel("uma-s-1p2", dataset="omol", device="cuda", inference_settings=settings,
+        fused = UMAModel("uma-s-1p2", dataset="omol", device="cuda",
+                         inference_settings=dataclasses.replace(settings, compile=compile_fused),
                          fused=True, fused_graph=True)
         L = float(read(XYZ).cell.array[0, 0])
         cfg = SimulatorConfig(timestep_fs=0.5, total_steps=0, initial_temperature_K=298.0, side_length_angstrom=L, cutoff_angstrom=6.0,
