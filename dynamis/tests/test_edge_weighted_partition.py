@@ -3,7 +3,8 @@
 import pytest
 import torch
 
-from dynamis.simulatorState import SimState, partial_edge_weights
+from dynamis.simulatorState import SimState
+from dynamis_state.dist_graph_builder import rank_edge_weights
 from dynamis_state.dynamis_state_impl import radius_graph_pbc_ex
 from dynamis_state import (
     DistEnvironment,
@@ -167,7 +168,10 @@ def test_sliced_edge_weights_match_auto_weighted_partition(k, strict, world_size
     cfg.enforce_max_strictly = strict
     cfg.cell, cfg.pbc = cfg.cell.to(dev), cfg.pbc.to(dev)
 
-    weights = sum(partial_edge_weights(mol.atom_positions, cfg, r, world_size) for r in range(world_size))
+    weights = sum(
+        rank_edge_weights(mol.atom_positions, cfg.cell, cfg.pbc, 5.0, r, world_size, k, strict, k > 0)
+        for r in range(world_size)
+    ).long()
     # The overload's formula on the global graph.
     edge_index = radius_graph_pbc_ex(mol.atom_positions, cfg.cell, cfg.pbc, 5.0, k, strict, None, None)[0]
     expect_weights = torch.bincount(edge_index[1], minlength=mol.num_atoms)
