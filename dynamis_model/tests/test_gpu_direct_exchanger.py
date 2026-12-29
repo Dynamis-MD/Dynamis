@@ -9,12 +9,15 @@ feature_push_backward, gradients should accumulate correctly.
 """
 
 import os
+import socket
+import time
 import pytest
 import torch
 import torch.multiprocessing as mp
 import torch.distributed as dist
 from dynamis_state import PartitionMessagePassingInfo
-from dynamis_model.comm.exchanger import GPUDirectExchanger
+from dynamis_model.comm import drift_flags
+from dynamis_model.comm.exchanger import GPUDirectExchanger, PaddedGPUDirectExchanger
 
 pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available() or torch.cuda.device_count() < 2,
@@ -778,6 +781,567 @@ def test_gpu_direct_exchanger_growth_factor_env_var(monkeypatch):
         GPUDirectExchanger()
 
 
+# ---------------------------------------------------------------------------
+# Helpers for graph-capture, determinism, counter-sync, and watchdog tests
+# ---------------------------------------------------------------------------
+
+
+def _free_port():
+    with socket.socket() as s:
+        s.bind(("", 0))
+        return s.getsockname()[1]
+
+
+def _init_dist(rank, world_size, port):
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+    dist.init_process_group(
+        "nccl",
+        init_method=f"tcp://127.0.0.1:{port}",
+        rank=rank,
+        world_size=world_size,
+    )
+    return device
+
+
+def _spawn_2gpu(worker_fn):
+    world_size = 2
+    port = _free_port()
+    mp.set_start_method("spawn", force=True)
+    manager = mp.Manager()
+    result_dict = manager.dict()
+    mp.spawn(
+        worker_fn,
+        args=(world_size, port, result_dict),
+        nprocs=world_size,
+        join=True,
+    )
+    return result_dict
+
+
+def _make_padded_inputs(rank, n_local_pair, sends_pair, n_full, F, step, device):
+    """Build deterministic forward features, grad_output (with poison on pad rows),
+    and exact expected forward/backward outputs for 2-rank PaddedGPUDirectExchanger."""
+    n_local = n_local_pair[rank]
+    peer = 1 - rank
+    peer_sends = sends_pair[peer]
+    own_sends = sends_pair[rank]
+    n_recv = len(peer_sends)
+    n_real = n_local + n_recv
+
+    atom_ids = torch.arange(n_local, dtype=torch.float32, device=device).unsqueeze(1)
+    feat_ids = torch.arange(F, dtype=torch.float32, device=device).unsqueeze(0)
+    x = (rank + 1) * 100.0 + atom_ids + feat_ids * 0.01 + step * 0.375
+
+    # Expected forward: [local | peer ghosts | row-0 pad]
+    expected_fwd = torch.empty((n_full, F), dtype=torch.float32, device=device)
+    expected_fwd[:n_local] = x
+    if n_recv > 0:
+        peer_idx = torch.tensor(peer_sends, dtype=torch.float32, device=device).unsqueeze(1)
+        expected_fwd[n_local:n_real] = (
+            (peer + 1) * 100.0 + peer_idx + feat_ids * 0.01 + step * 0.375
+        )
+    if n_full > n_real:
+        expected_fwd[n_real:] = x[0:1].expand(n_full - n_real, F)
+
+    # Non-trivial grad_output with poison on pad rows [n_real : n_full]
+    grad_out = torch.empty((n_full, F), dtype=torch.float32, device=device)
+    grad_out[:n_local] = 1.25 + step * 0.125 + atom_ids * 0.01 + feat_ids * 0.003
+    if n_recv > 0:
+        g_ids = torch.arange(n_recv, dtype=torch.float32, device=device).unsqueeze(1)
+        grad_out[n_local:n_real] = (
+            (rank + 1) * 2.0 + step * 0.25 + g_ids * 0.05 + feat_ids * 0.007
+        )
+    if n_full > n_real:
+        grad_out[n_real:] = 9999.0
+
+    # Expected backward: local grad + peer's ghost grads for atoms we sent to peer
+    expected_bwd = grad_out[:n_local].clone()
+    if len(own_sends) > 0:
+        peer_g_ids = torch.arange(len(own_sends), dtype=torch.float32, device=device).unsqueeze(1)
+        peer_ghost_grad = (
+            (peer + 1) * 2.0 + step * 0.25 + peer_g_ids * 0.05 + feat_ids * 0.007
+        )
+        send_idx_t = torch.tensor(own_sends, dtype=torch.int64, device=device)
+        expected_bwd.index_add_(0, send_idx_t, peer_ghost_grad)
+
+    return x, grad_out, expected_fwd, expected_bwd
+
+
+def _worker_graph_capture_replay_rebuild(rank, world_size, port, result_dict):
+    """Test Group 1: CUDA graph capture + replay + in-capacity halo rebuild parity."""
+    device = _init_dist(rank, world_size, port)
+    F = 16
+    n_local = (50, 60)
+    sends_1 = ([0, 2, 4, 6, 8], [1, 3, 5, 7, 9, 11])
+    sends_2 = ([1, 3, 5, 7, 9, 11, 13], [0, 2, 4, 6, 8, 10, 12, 14, 16])
+
+    ex = PaddedGPUDirectExchanger(max_feature_dim=F, buffer_growth_factor=2.0)
+    default_graph_capture = ex.graph_capture_mode
+    info_1 = _build_custom_partition_info(rank, world_size, device, n_local, sends_1)
+    ex.setup_exchanger(F, info_1, device)
+    replay_safe_after_setup = ex.replay_safe
+    gen_1 = ex.generation
+    n_full = ex.n_full
+
+    static_x = torch.zeros((n_local[rank], F), dtype=torch.float32, device=device)
+    static_grad_out = torch.zeros((n_full, F), dtype=torch.float32, device=device)
+    static_fwd_out = torch.zeros((n_full, F), dtype=torch.float32, device=device)
+    static_bwd_out = torch.zeros((n_local[rank], F), dtype=torch.float32, device=device)
+
+    # Warmup on side stream before CUDA graph capture
+    warmup_stream = torch.cuda.Stream(device=device)
+    warmup_stream.wait_stream(torch.cuda.current_stream(device=device))
+    with torch.cuda.stream(warmup_stream):
+        static_fwd_out.copy_(ex.feature_push_forward(static_x, info_1))
+        static_bwd_out.copy_(
+            ex.feature_push_backward(static_grad_out, [n_local[rank], F], info_1)
+        )
+    torch.cuda.current_stream(device=device).wait_stream(warmup_stream)
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        static_fwd_out.copy_(ex.feature_push_forward(static_x, info_1))
+        static_bwd_out.copy_(
+            ex.feature_push_backward(static_grad_out, [n_local[rank], F], info_1)
+        )
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    phase1_ok = True
+    for step in range(1, 4):
+        x, grad_out, exp_fwd, exp_bwd = _make_padded_inputs(
+            rank, n_local, sends_1, n_full, F, step, device
+        )
+        static_x.copy_(x)
+        static_grad_out.copy_(grad_out)
+        g.replay()
+        torch.cuda.synchronize()
+        if not torch.allclose(static_fwd_out, exp_fwd, rtol=1e-6, atol=1e-6):
+            phase1_ok = False
+        if not torch.allclose(static_bwd_out, exp_bwd, rtol=1e-5, atol=1e-5):
+            phase1_ok = False
+
+    # In-capacity halo rebuild (num_local unchanged, halo counts fit in n_full & 2x capacity)
+    info_2 = _build_custom_partition_info(rank, world_size, device, n_local, sends_2)
+    ex.setup_exchanger(F, info_2, device)
+    gen_2 = ex.generation
+    alloc_counts = (
+        ex.exchanger.x_alloc_count(),
+        ex.exchanger.grad_alloc_count(),
+        ex.exchanger.sync_alloc_count(),
+    )
+
+    # Replay the SAME captured graph without re-capturing
+    phase2_ok = True
+    for step in range(10, 13):
+        x, grad_out, exp_fwd, exp_bwd = _make_padded_inputs(
+            rank, n_local, sends_2, n_full, F, step, device
+        )
+        static_x.copy_(x)
+        static_grad_out.copy_(grad_out)
+        g.replay()
+        torch.cuda.synchronize()
+        if not torch.allclose(static_fwd_out, exp_fwd, rtol=1e-6, atol=1e-6):
+            phase2_ok = False
+        if not torch.allclose(static_bwd_out, exp_bwd, rtol=1e-5, atol=1e-5):
+            phase2_ok = False
+
+    del g
+    ex.teardown()
+    dist.destroy_process_group()
+    result_dict[rank] = {
+        "default_graph_capture": default_graph_capture,
+        "replay_safe_after_setup": replay_safe_after_setup,
+        "phase1_ok": phase1_ok,
+        "phase2_ok": phase2_ok,
+        "gen_1": gen_1,
+        "gen_2": gen_2,
+        "alloc_counts": alloc_counts,
+    }
+
+
+def _worker_bitwise_bwd_determinism(rank, world_size, port, result_dict):
+    """Test Group 2: Bitwise backward determinism for F=3 (scalar) and F=128 (float4)."""
+    device = _init_dist(rank, world_size, port)
+    n_local_pair = (50, 60)
+    # Duplicate owned atom indices so multiple ghost grads accumulate into the same atom
+    sends_pair = ([2, 5, 2, 7, 2, 5, 2, 10], [3, 1, 3, 8, 3, 1, 3])
+    n_local = n_local_pair[rank]
+    peer = 1 - rank
+    own_sends = sends_pair[rank]
+    n_recv = len(sends_pair[peer])
+
+    ex = GPUDirectExchanger(max_feature_dim=128, graph_capture=True)
+    info = _build_custom_partition_info(rank, world_size, device, n_local_pair, sends_pair)
+    ex.setup_exchanger(128, info, device)
+
+    results_by_f = {}
+    for F in (3, 128):
+        # Deterministic fractional float32 gradients where floating-point addition order matters
+        gen = torch.Generator(device="cpu").manual_seed(1000 + rank * 77 + F)
+        grad_out_cpu = torch.randn((n_local + n_recv, F), generator=gen, dtype=torch.float32)
+        grad_out = grad_out_cpu.to(device)
+
+        # Compute peer's grad_out identically on CPU to form exact float32 reference sum
+        peer_n_local = n_local_pair[peer]
+        peer_n_recv = len(own_sends)
+        peer_gen = torch.Generator(device="cpu").manual_seed(1000 + peer * 77 + F)
+        peer_grad_out = torch.randn(
+            (peer_n_local + peer_n_recv, F), generator=peer_gen, dtype=torch.float32
+        )
+        ref_grad = grad_out_cpu[:n_local].clone()
+        for src_row, atom_idx in enumerate(own_sends):
+            ref_grad[atom_idx] += peer_grad_out[peer_n_local + src_row]
+        ref_grad_gpu = ref_grad.to(device)
+
+        # Eager reference under graph_capture=True
+        eager_grad = ex.feature_push_backward(grad_out, [n_local, F], info).clone()
+        torch.cuda.synchronize()
+
+        # Capture CUDA graph for backward pass and replay 10 times
+        static_grad_out = grad_out.clone()
+        static_bwd_out = torch.zeros((n_local, F), dtype=torch.float32, device=device)
+
+        warmup_stream = torch.cuda.Stream(device=device)
+        warmup_stream.wait_stream(torch.cuda.current_stream(device=device))
+        with torch.cuda.stream(warmup_stream):
+            static_bwd_out.copy_(ex.feature_push_backward(static_grad_out, [n_local, F], info))
+        torch.cuda.current_stream(device=device).wait_stream(warmup_stream)
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        g = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(g):
+            static_bwd_out.copy_(ex.feature_push_backward(static_grad_out, [n_local, F], info))
+        torch.cuda.synchronize()
+        dist.barrier()
+
+        runs = []
+        for _ in range(10):
+            static_bwd_out.zero_()
+            g.replay()
+            torch.cuda.synchronize()
+            runs.append(static_bwd_out.clone())
+
+        del g
+        ref_ok = torch.allclose(runs[0], ref_grad_gpu, rtol=1e-5, atol=1e-5)
+        bitwise_replays = all(torch.equal(r, runs[0]) for r in runs[1:])
+        bitwise_vs_eager = torch.equal(eager_grad, runs[0])
+        results_by_f[F] = {
+            "ref_ok": ref_ok,
+            "bitwise_replays": bitwise_replays,
+            "bitwise_vs_eager": bitwise_vs_eager,
+        }
+
+    ex.teardown()
+    dist.destroy_process_group()
+    result_dict[rank] = results_by_f
+
+
+def _worker_eager_isolation_and_counter_sync(rank, world_size, port, result_dict):
+    """Test Group 3: Eager default isolation + ce_threshold_bytes_ + counter_reset_threshold_."""
+    device = _init_dist(rank, world_size, port)
+    F = 16
+    n_local_pair = (50, 60)
+    sends_pair = ([0, 2, 4, 6, 8], [1, 3, 5, 7, 9, 11])
+    info = _build_custom_partition_info(rank, world_size, device, n_local_pair, sends_pair)
+
+    # Part A: Eager default isolation + ce_threshold_bytes_
+    ex_eager = GPUDirectExchanger(max_feature_dim=F, buffer_growth_factor=1.5)
+    eager_init_flags = (
+        ex_eager.graph_capture_mode,
+        ex_eager.exchanger.graph_capture_mode(),
+        ex_eager.replay_safe,
+    )
+    ex_eager.setup_exchanger(F, info, device)
+    eager_replay_safe_after_setup = ex_eager.replay_safe
+    ex_eager.exchanger.set_ce_threshold_bytes(1)
+    eager_ce_ok = True
+    for s in range(2):
+        eager_ce_ok = eager_ce_ok and _verify_exchange_round(
+            ex_eager, rank, device, n_local_pair, sends_pair, F, info, step_tag=0.1 * s
+        )
+    torch.cuda.synchronize()
+    eager_push_count = ex_eager.exchanger.push_count()
+    ex_eager.teardown()
+
+    # Part B: counter_reset_threshold_ synced from device replays + toggling graph_capture_mode(False)
+    ex = GPUDirectExchanger(max_feature_dim=F, buffer_growth_factor=1.5, graph_capture=True)
+    ex.exchanger.set_counter_reset_threshold(4)
+    ex.setup_exchanger(F, info, device)
+    cap_replay_safe = ex.replay_safe
+
+    n_local = n_local_pair[rank]
+    n_recv = len(sends_pair[1 - rank])
+    static_x = torch.zeros((n_local, F), dtype=torch.float32, device=device)
+    static_grad_out = torch.ones((n_local + n_recv, F), dtype=torch.float32, device=device)
+    static_fwd_out = torch.zeros((n_local + n_recv, F), dtype=torch.float32, device=device)
+    static_bwd_out = torch.zeros((n_local, F), dtype=torch.float32, device=device)
+
+    warmup_stream = torch.cuda.Stream(device=device)
+    warmup_stream.wait_stream(torch.cuda.current_stream(device=device))
+    with torch.cuda.stream(warmup_stream):
+        static_fwd_out.copy_(ex.feature_push_forward(static_x, info))
+        static_bwd_out.copy_(ex.feature_push_backward(static_grad_out, [n_local, F], info))
+    torch.cuda.current_stream(device=device).wait_stream(warmup_stream)
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        static_fwd_out.copy_(ex.feature_push_forward(static_x, info))
+        static_bwd_out.copy_(ex.feature_push_backward(static_grad_out, [n_local, F], info))
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # Warmup incremented counter by 2 (1 fwd + 1 bwd); 2 graph replays advance GPU counter to 6 >= 4
+    # while host call_counter_ remains 2 (< 4).
+    for _ in range(2):
+        g.replay()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # Re-setup must sync local_counter_[0] -> call_counter_ before threshold check
+    ex.setup_exchanger(F, info, device)
+    post_reset_counts = (
+        ex.exchanger.sync_alloc_count(),
+        ex.exchanger.x_alloc_count(),
+        ex.exchanger.grad_alloc_count(),
+        ex.exchanger.push_count(),
+    )
+
+    # Replay 1 more time (2 pushes on device while host call_counter_ == 0)
+    g.replay()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # Toggle back to eager mode: must sync device counter (2) to host push_count()
+    ex.set_graph_capture_mode(False)
+    toggled_state = (
+        ex.graph_capture_mode,
+        ex.replay_safe,
+        ex.exchanger.push_count(),
+    )
+
+    # Subsequent eager pushes with ce_threshold_bytes_ > 0 must run cleanly
+    ex.exchanger.set_ce_threshold_bytes(1)
+    post_toggle_ok = True
+    for s in range(2):
+        post_toggle_ok = post_toggle_ok and _verify_exchange_round(
+            ex, rank, device, n_local_pair, sends_pair, F, info, step_tag=1.0 + 0.1 * s
+        )
+    torch.cuda.synchronize()
+    final_push_count = ex.exchanger.push_count()
+
+    del g
+    ex.teardown()
+    dist.destroy_process_group()
+    result_dict[rank] = {
+        "eager_init_flags": eager_init_flags,
+        "eager_replay_safe_after_setup": eager_replay_safe_after_setup,
+        "eager_ce_ok": eager_ce_ok,
+        "eager_push_count": eager_push_count,
+        "cap_replay_safe": cap_replay_safe,
+        "post_reset_counts": post_reset_counts,
+        "toggled_state": toggled_state,
+        "post_toggle_ok": post_toggle_ok,
+        "final_push_count": final_push_count,
+    }
+
+
+def _worker_neighbor_only_and_watchdog(rank, world_size, port, result_dict):
+    """Test Group 4: Neighbor-only graphed wait + eager all-rank drift-watchdog piggyback."""
+    device = _init_dist(rank, world_size, port)
+    F = 8
+    n_local_pair = (20, 20)
+
+    # --- Part A: Disconnected topology (num_neighbors == 0) ---
+    sends_disc = ([], [])
+    info_disc = _build_custom_partition_info(rank, world_size, device, n_local_pair, sends_disc)
+    flags = drift_flags.enable(device)
+    ex = GPUDirectExchanger(max_feature_dim=F, graph_capture=True)
+    ex.setup_exchanger(F, info_disc, device)
+
+    static_x = torch.full((n_local_pair[rank], F), float(rank + 1), dtype=torch.float32, device=device)
+    static_fwd = torch.zeros((n_local_pair[rank], F), dtype=torch.float32, device=device)
+
+    # Warmup eager push so drift_flags are wired into DevPushMeta
+    ex.feature_push_forward(static_x, info_disc)
+    torch.cuda.synchronize()
+    n_wired_disc = flags.n_wired
+    flags.clear()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        static_fwd.copy_(ex.feature_push_forward(static_x, info_disc))
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # Graphed push on rank 0 must complete immediately while disconnected rank 1 sleeps,
+    # and must leave wd_global untouched (0) even with flags.local == 3.
+    rank0_fast_ok = True
+    rank0_wd_untouched = True
+    if rank == 1:
+        torch.cuda._sleep(800_000_000)
+        g.replay()
+    else:
+        flags.local.fill_(3)
+        t0 = time.perf_counter()
+        g.replay()
+        torch.cuda.synchronize()
+        elapsed = time.perf_counter() - t0
+        rank0_fast_ok = elapsed < 0.15
+        rank0_wd_untouched = int(flags.global_.item()) == 0
+        flags.local.zero_()
+
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # Eager push with watchdog wired must wait on ALL ranks (even disconnected rank 1)
+    if rank == 1:
+        torch.cuda._sleep(500_000_000)
+        flags.local.fill_(2)
+    else:
+        flags.local.fill_(1)
+    ex.feature_push_forward(static_x, info_disc)
+    torch.cuda.synchronize()
+    eager_all_rank_or = int(flags.global_.item())
+
+    del g
+    ex.teardown()
+    drift_flags.disable()
+    dist.barrier()
+
+    # --- Part B: Connected topology, interleaved eager + odd/even graphed pushes ---
+    sends_conn = ([0, 1, 2], [3, 4, 5])
+    info_conn = _build_custom_partition_info(rank, world_size, device, n_local_pair, sends_conn)
+    flags = drift_flags.enable(device)
+    ex_conn = GPUDirectExchanger(max_feature_dim=F, graph_capture=True)
+    ex_conn.setup_exchanger(F, info_conn, device)
+
+    static_fwd_conn = torch.zeros(
+        (n_local_pair[rank] + len(sends_conn[1 - rank]), F), dtype=torch.float32, device=device
+    )
+    # Warmup eager push to wire flags into DevPushMeta
+    ex_conn.feature_push_forward(static_x, info_conn)
+    torch.cuda.synchronize()
+    n_wired_conn = flags.n_wired
+    flags.clear()
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    g_conn = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g_conn):
+        static_fwd_conn.copy_(ex_conn.feature_push_forward(static_x, info_conn))
+    torch.cuda.synchronize()
+    dist.barrier()
+
+    # Interleave eager watchdog pushes with odd (1, 3) and even (2) graphed pushes
+    schedule = [
+        ("eager", (1, 0)),
+        ("graph", 1),
+        ("eager", (0, 2)),
+        ("graph", 2),
+        ("eager", (2, 1)),
+        ("graph", 3),
+        ("eager", (0, 0)),
+        ("graph", 2),
+        ("eager", (3, 1)),
+        ("eager", (0, 0)),
+    ]
+    interleave_ok = True
+    for kind, arg in schedule:
+        if kind == "eager":
+            flags.local.fill_(arg[rank])
+            ex_conn.feature_push_forward(static_x, info_conn)
+            torch.cuda.synchronize()
+            expected = arg[0] | arg[1]
+            if int(flags.global_.item()) != expected:
+                interleave_ok = False
+        else:
+            # Non-zero sentinel during graphed replays must not leak into c[1..2]
+            flags.local.fill_(3)
+            for _ in range(arg):
+                g_conn.replay()
+            torch.cuda.synchronize()
+
+    del g_conn
+    ex_conn.teardown()
+    drift_flags.disable()
+    dist.destroy_process_group()
+    result_dict[rank] = {
+        "n_wired_disc": n_wired_disc,
+        "rank0_fast_ok": rank0_fast_ok,
+        "rank0_wd_untouched": rank0_wd_untouched,
+        "eager_all_rank_or": eager_all_rank_or,
+        "n_wired_conn": n_wired_conn,
+        "interleave_ok": interleave_ok,
+    }
+
+
+def test_gpu_direct_exchanger_graph_capture_replay_rebuild_2gpu():
+    """PaddedGPUDirectExchanger captures forward+backward, replays, and handles in-capacity halo rebuilds."""
+    result_dict = _spawn_2gpu(_worker_graph_capture_replay_rebuild)
+    for rank in range(2):
+        r = result_dict[rank]
+        assert r["default_graph_capture"] is True
+        assert r["replay_safe_after_setup"] is True
+        assert r["phase1_ok"], f"Rank {rank}: graph replay parity mismatch before rebuild"
+        assert r["phase2_ok"], f"Rank {rank}: graph replay parity mismatch after halo rebuild"
+        assert r["gen_1"] == r["gen_2"], f"Rank {rank}: padded generation changed ({r['gen_1']} -> {r['gen_2']})"
+        assert r["alloc_counts"] == (1, 1, 1), f"Rank {rank}: unexpected reallocs {r['alloc_counts']}"
+
+
+def test_gpu_direct_exchanger_bitwise_bwd_determinism_2gpu():
+    """Backward CSR gather is bitwise deterministic for F=3 and F=128 with duplicate send indices."""
+    result_dict = _spawn_2gpu(_worker_bitwise_bwd_determinism)
+    for rank in range(2):
+        for F in (3, 128):
+            res = result_dict[rank][F]
+            assert res["ref_ok"], f"Rank {rank}, F={F}: backward numerical mismatch vs reference"
+            assert res["bitwise_replays"], f"Rank {rank}, F={F}: replays were not bitwise identical"
+            assert res["bitwise_vs_eager"], f"Rank {rank}, F={F}: eager vs replay not bitwise identical"
+
+
+def test_gpu_direct_exchanger_eager_isolation_and_counter_sync_2gpu():
+    """Eager default isolation, CE threshold, counter_reset_threshold sync, and mode toggle."""
+    result_dict = _spawn_2gpu(_worker_eager_isolation_and_counter_sync)
+    for rank in range(2):
+        r = result_dict[rank]
+        assert r["eager_init_flags"] == (False, False, False)
+        assert r["eager_replay_safe_after_setup"] is False
+        assert r["eager_ce_ok"], f"Rank {rank}: eager CE threshold push failed"
+        assert r["eager_push_count"] == 4
+        assert r["cap_replay_safe"] is True
+        assert r["post_reset_counts"] == (2, 1, 1, 0), (
+            f"Rank {rank}: expected (sync=2, x=1, grad=1, push=0), got {r['post_reset_counts']}"
+        )
+        assert r["toggled_state"] == (False, False, 2), (
+            f"Rank {rank}: unexpected state after toggle {r['toggled_state']}"
+        )
+        assert r["post_toggle_ok"], f"Rank {rank}: eager push failed after mode toggle"
+        assert r["final_push_count"] == 6
+
+
+def test_gpu_direct_exchanger_neighbor_only_and_watchdog_2gpu():
+    """Graphed neighbor-only wait and interleaved eager drift-watchdog ping-pong OR."""
+    result_dict = _spawn_2gpu(_worker_neighbor_only_and_watchdog)
+    assert result_dict[0]["rank0_fast_ok"], "Graphed push waited on disconnected peer"
+    assert result_dict[0]["rank0_wd_untouched"], "Graphed push modified wd_global"
+    for rank in range(2):
+        r = result_dict[rank]
+        assert r["n_wired_disc"] == 1 and r["n_wired_conn"] == 1
+        assert r["eager_all_rank_or"] == 3, (
+            f"Rank {rank}: eager push did not wait/OR disconnected peer ({r['eager_all_rank_or']})"
+        )
+        assert r["interleave_ok"], f"Rank {rank}: watchdog ping-pong OR failed across interleaved pushes"
+
+
 if __name__ == "__main__":
     test_gpu_direct_exchanger_forward_backward_2gpu()
     test_gpu_direct_exchanger_reset_buffers_2gpu()
@@ -786,3 +1350,8 @@ if __name__ == "__main__":
     test_gpu_direct_exchanger_halo_rebuild_reuses_handles_2gpu()
     test_gpu_direct_exchanger_asymmetric_overflow_partial_realloc_2gpu()
     test_gpu_direct_exchanger_feature_dim_growth_2gpu()
+    test_gpu_direct_exchanger_counter_reset_2gpu()
+    test_gpu_direct_exchanger_graph_capture_replay_rebuild_2gpu()
+    test_gpu_direct_exchanger_bitwise_bwd_determinism_2gpu()
+    test_gpu_direct_exchanger_eager_isolation_and_counter_sync_2gpu()
+    test_gpu_direct_exchanger_neighbor_only_and_watchdog_2gpu()

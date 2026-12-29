@@ -68,13 +68,14 @@ void FeatureExchanger::teardown()
     send_local_indices_.reset();
 }
 
-torch::Tensor FeatureExchanger::feature_push_forward(const torch::Tensor &local_features)
+torch::Tensor FeatureExchanger::feature_push_forward(const torch::Tensor &local_features,
+                                                     int64_t n_out)
 {
     TORCH_CHECK(is_setup(),
                 "FeatureExchanger: not set up. Call prepare_setup()/complete_setup() first.");
-    TORCH_CHECK(local_features.dim() == 2,
-                "local_features must be 2-D [num_local, feature_dim], got dim=",
-                local_features.dim());
+    TORCH_CHECK(local_features.dim() == 2 && local_features.is_cuda(),
+                "local_features must be a 2-D CUDA tensor [num_local, feature_dim], got ",
+                local_features.sizes());
 
     int64_t N_local = num_local_;
     int64_t F = local_features.size(1);
@@ -86,12 +87,22 @@ torch::Tensor FeatureExchanger::feature_push_forward(const torch::Tensor &local_
                 "local_features feature_dim (", F, ") exceeds configured max_feature_dim (",
                 max_feature_dim_, ")");
 
+    int64_t total_atoms = N_local + total_recv_;
+    if (n_out < 0)
+        n_out = total_atoms;
+    TORCH_CHECK(n_out >= total_atoms,
+                "n_out (", n_out, ") < num_local + total_recv (", total_atoms, ")");
+    TORCH_CHECK(N_local > 0 || n_out == total_recv_, "padding rows need a local row 0");
+
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(
         local_features.device().index()).stream();
 
+    auto dev_out = backend_->exchange_forward(local_features, n_out, stream, ce_threshold_bytes_);
+    if (dev_out.defined())
+        return dev_out;
+
     int64_t slot = (num_slots_ > 1) ? backend_->next_slot() : 0;
     int64_t x_rows_per_slot = x_buffer_.size(0) / num_slots_;
-    int64_t total_atoms = N_local + total_recv_;
     TORCH_CHECK(total_atoms <= x_rows_per_slot,
                 "FeatureExchanger: active atom count (", total_atoms,
                 ") exceeds x_buffer slot capacity (", x_rows_per_slot, ")");
@@ -105,36 +116,61 @@ torch::Tensor FeatureExchanger::feature_push_forward(const torch::Tensor &local_
 
     backend_->push_forward_slot(x_view, F, slot, stream, ce_threshold_bytes_);
 
-    return x_view.clone();
+    if (n_out == total_atoms) {
+        return x_view.clone();
+    }
+    auto padded = torch::empty({ n_out, F }, x_view.options());
+    if (total_atoms > 0) {
+        padded.narrow(0, 0, total_atoms).copy_(x_view);
+    }
+    padded.narrow(0, total_atoms, n_out - total_atoms)
+            .copy_(x_view.narrow(0, 0, 1).expand({ n_out - total_atoms, F }));
+    return padded;
 }
 
-torch::Tensor FeatureExchanger::feature_push_backward(const torch::Tensor &grad_output)
+torch::Tensor FeatureExchanger::feature_push_backward(const torch::Tensor &grad_output,
+                                                      bool allow_padded)
 {
     TORCH_CHECK(is_setup(),
                 "FeatureExchanger: not set up. Call prepare_setup()/complete_setup() first.");
-    TORCH_CHECK(grad_output.dim() == 2,
-                "grad_output must be 2-D [num_local + total_recv, feature_dim], got dim=",
-                grad_output.dim());
+    TORCH_CHECK(grad_output.dim() == 2 && grad_output.is_cuda(),
+                "grad_output must be a 2-D CUDA tensor [num_local + total_recv, feature_dim], got ",
+                grad_output.sizes());
 
     int64_t N_local = num_local_;
+    int64_t total_atoms = N_local + total_recv_;
     int64_t F = grad_output.size(1);
 
-    TORCH_CHECK(grad_output.size(0) == N_local + total_recv_,
-                "grad_output row mismatch: expected ", N_local + total_recv_,
-                ", got ", grad_output.size(0));
+    if (allow_padded) {
+        TORCH_CHECK(grad_output.size(0) >= total_atoms,
+                    "grad_output row mismatch: expected >= ", total_atoms,
+                    ", got ", grad_output.size(0));
+    } else {
+        TORCH_CHECK(grad_output.size(0) == total_atoms,
+                    "grad_output row mismatch: expected ", total_atoms,
+                    ", got ", grad_output.size(0));
+    }
     TORCH_CHECK(F > 0 && F <= max_feature_dim_,
                 "grad_output feature_dim (", F, ") exceeds configured max_feature_dim (",
                 max_feature_dim_, ")");
 
+    auto g_eff = (allow_padded && grad_output.size(0) > total_atoms)
+            ? grad_output.narrow(0, 0, total_atoms)
+            : grad_output;
+
     cudaStream_t stream = c10::cuda::getCurrentCUDAStream(
         grad_output.device().index()).stream();
 
-    auto grad_contig = grad_output.is_contiguous() ? grad_output : grad_output.contiguous();
+    auto dev_grad = backend_->exchange_backward(g_eff, stream);
+    if (dev_grad.defined())
+        return dev_grad;
+
+    auto grad_contig = g_eff.is_contiguous() ? g_eff : g_eff.contiguous();
     int64_t slot = (num_slots_ > 1) ? backend_->next_slot() : 0;
 
     backend_->push_backward_slot(grad_contig, F, slot, stream);
 
-    torch::Tensor grad_input = grad_output.narrow(0, 0, N_local).clone();
+    torch::Tensor grad_input = g_eff.narrow(0, 0, N_local).clone();
 
     if (total_send_ > 0) {
         int64_t grad_rows_per_slot = grad_recv_buffer_.size(0) / num_slots_;
